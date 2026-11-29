@@ -28,6 +28,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 // Saturation answers the flow controller's pool gate: 0.0 (NOT saturated), always. It is also
@@ -207,6 +208,9 @@ func (r *GroupScheduler) RegisterDependencies(reg fwkdl.Registrar) error {
 	if err := r.validateResidencyProducer(); err != nil {
 		return err
 	}
+	if err := r.validateDisaggregation(); err != nil {
+		return err
+	}
 	return reg.Register(fwkdl.PendingRegistration{
 		Owner:      r.typedName,
 		SourceType: sourcenotifications.EndpointNotificationSourceType,
@@ -221,6 +225,11 @@ func (r *GroupScheduler) RegisterDependencies(reg fwkdl.Registrar) error {
 // rememberEndpoint adds an endpoint to the KNOWN set, which is what capacity_missing reports on.
 func (r *GroupScheduler) rememberEndpoint(md *fwkdl.EndpointMetadata) {
 	if md == nil {
+		return
+	}
+	// THE ONE ROLE GATE (disaggregation): an endpoint that is never KNOWN is never learned, so it never
+	// becomes an engine — no seat budget, no seated thread. Prefill pods are the decider's, not ours.
+	if r.cfg.Disaggregation != "" && !servesDecode(md) {
 		return
 	}
 	key := endpointKey(md)
@@ -266,6 +275,21 @@ func (r *GroupScheduler) knownEndpoints() []string {
 	r.capMu.Unlock()
 	sort.Strings(keys)
 	return keys
+}
+
+// servesDecode is the decode-filter's own set (bylabel.NewDecodeRole): no role label, or decode,
+// prefill-decode, encode-prefill-decode. The engines the group seats on must be exactly the decode
+// profile's candidates.
+func servesDecode(md *fwkdl.EndpointMetadata) bool {
+	role, defined := md.Labels[bylabel.RoleLabel]
+	if !defined {
+		return true
+	}
+	switch role {
+	case bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+		return true
+	}
+	return false
 }
 
 // endpointKey is the engine id every capacity path speaks: the endpoint's namespaced name.

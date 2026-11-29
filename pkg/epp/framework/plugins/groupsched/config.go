@@ -155,7 +155,23 @@ type Config struct {
 	// idle) by the oldest last dispatch — the oldest tier recency — instead of queued-turn-first then
 	// earliest-seated.
 	VictimOldestDispatch bool `json:"victimOldestDispatch,omitempty"`
+	// Disaggregation is P/D under the group: "" (off — today's behaviour exactly) or "cold-entries".
+	// With "cold-entries" only decode-role endpoints (llm-d.ai/role decode, prefill-decode,
+	// encode-prefill-decode, or no role label — the decode-filter's own set) become engines, and a
+	// seat ENTRY (a first turn or a re-entry) whose local prefill on its seat engine exceeds
+	// LocalPrefillTokens is marked SPLIT: its released request is prefilled on a prefill pod (the
+	// group-split-pd-decider reads the mark). Every other request — every later turn of a seated
+	// thread — prefills locally, where its KV already is.
+	Disaggregation string `json:"disaggregation,omitempty"`
+	// LocalPrefillTokens is the decode engines' own prefill chunk (vLLM --max-num-batched-tokens): an
+	// entry whose local prefill fits one chunk stays local. An engine setting echoed here, not a knob;
+	// required by, and only read by, Disaggregation.
+	LocalPrefillTokens int64 `json:"localPrefillTokens,omitempty"`
 }
+
+// DisaggColdEntries is the one Disaggregation mode: split a seat entry whose local prefill exceeds
+// LocalPrefillTokens.
+const DisaggColdEntries = "cold-entries"
 
 // defaultConfig is what a config that omits every key gets: the shipped arm's own numbers.
 func defaultConfig() Config {
@@ -250,6 +266,24 @@ func (c Config) validate() error {
 	}
 	if c.RoomHoldMaxSeconds < 0 {
 		return fmt.Errorf("roomHoldMaxSeconds must be >= 0 (0 = no last resort), got %v", c.RoomHoldMaxSeconds)
+	}
+	switch c.Disaggregation {
+	case "":
+		if c.LocalPrefillTokens != 0 {
+			return fmt.Errorf("localPrefillTokens is read only by disaggregation, which is off")
+		}
+	case DisaggColdEntries:
+		if c.LocalPrefillTokens <= 0 {
+			return fmt.Errorf("disaggregation %q needs localPrefillTokens: the decode engines' prefill chunk (vLLM --max-num-batched-tokens), got %d", c.Disaggregation, c.LocalPrefillTokens)
+		}
+		if !c.ColdValveOff || c.RoomGate {
+			return fmt.Errorf("disaggregation needs coldValveOff and no roomGate: the entries it splits are paced by the prefill pods' own queues, not by a valve")
+		}
+		if c.TierCapacityTokens > 0 && !c.OwnTierIndex && c.CPUResidencyProducer == "" {
+			return fmt.Errorf("disaggregation with a CPU tier needs a residency read (ownTierIndex or cpuResidencyProducer): without it a returner whose prefix the tier still holds looks cold and is split")
+		}
+	default:
+		return fmt.Errorf("disaggregation must be %q (or absent), got %q", DisaggColdEntries, c.Disaggregation)
 	}
 	if c.InflightReapSeconds < 60 {
 		return fmt.Errorf("inflightReapSeconds must be >= 60 (it is the belt over an unobserved termination, not a timeout: it must sit above the client's own request timeout; got %v)", c.InflightReapSeconds)

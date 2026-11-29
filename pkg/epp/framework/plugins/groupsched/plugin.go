@@ -69,6 +69,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/threadidentity"
 )
 
@@ -334,6 +335,41 @@ func (r *GroupScheduler) validateResidencyProducer() error {
 	r.logger.V(logutil.DEFAULT).Info("group-scheduler: CPU-residency placement ON — engines are ordered by the tokens each would really prefill (its tier's resident prefix discounted); admission, rotation and charges are unchanged",
 		"producer", name, "capacityBlocks", c.CapacityBlocks, "blockSizeTokens", c.BlockSizeTokens)
 	return nil
+}
+
+// validateDisaggregation is the P/D startup gate (disaggregation on): the split mark is only ever read
+// by a group-split-pd-decider that names THIS plugin, behind a disagg-profile-handler. Without both the
+// marks would be computed and never acted on — every entry would silently prefill locally.
+func (r *GroupScheduler) validateDisaggregation() error {
+	if r.cfg.Disaggregation == "" || r.handle == nil {
+		return nil // off, or unit/test mode
+	}
+	var handler, decider bool
+	for _, p := range r.handle.GetAllPluginsWithNames() {
+		switch p.TypedName().Type {
+		case disagg.DisaggProfileHandlerType:
+			handler = true
+		case disagg.GroupSplitPDDeciderPluginType:
+			if d, ok := p.(interface{ GroupSchedulerName() string }); ok && d.GroupSchedulerName() == r.typedName.Name {
+				decider = true
+			}
+		}
+	}
+	if !handler || !decider {
+		return fmt.Errorf("the '%s' plugin %q has disaggregation %q, but the config lacks a '%s' (found %t) or a '%s' whose groupScheduler is %q (found %t)",
+			PluginType, r.typedName.Name, r.cfg.Disaggregation, disagg.DisaggProfileHandlerType, handler,
+			disagg.GroupSplitPDDeciderPluginType, r.typedName.Name, decider)
+	}
+	r.logger.V(logutil.DEFAULT).Info("group-scheduler: DISAGGREGATION ON — only decode-role endpoints are engines; a seat entry whose local prefill exceeds localPrefillTokens is prefilled on a prefill pod",
+		"mode", r.cfg.Disaggregation, "localPrefillTokens", r.cfg.LocalPrefillTokens)
+	return nil
+}
+
+// SplitVerdict is the read the group-split-pd-decider makes (disaggregation): whether this request is
+// its thread's cold entry, marked to be prefilled on a prefill pod. known is false for a request the
+// group does not track.
+func (r *GroupScheduler) SplitVerdict(requestID string) (split, known bool) {
+	return r.sched.SplitOfRequest(requestID)
 }
 
 // TypedName is the plugin's name in the framework (the registration key).

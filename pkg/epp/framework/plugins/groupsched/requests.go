@@ -50,15 +50,20 @@ func (s *Scheduler) release(m *thread, reqID string, chains []Chain, now time.Ti
 		s.noteAnomaly(anomalyNoRequestID)
 		return
 	}
-	if _, tracked := s.reqs[reqID]; tracked {
+	// THE P/D MARK (disaggregation) rides on the FIRST request released after the seat: that request
+	// is the entry's cold prefill, every later one is a turn of a seated thread.
+	split := m.splitPending
+	m.splitPending = false
+	if old, tracked := s.reqs[reqID]; tracked {
 		// a RE-release of a request already tracked (a retry that re-entered the queue): replacing
 		// the record must correct the counts it was holding, or the thread is charged twice for one
-		// turn.
+		// turn. A retried entry keeps its mark.
+		split = split || old.split
 		s.dropRequest(reqID, now)
 	}
 	s.reqs[reqID] = &reqRec{thread: m.id, chains: chains, released: now,
 		queueWait: obs.queueWait, predictedCached: obs.predictedCached, promptTokens: obs.promptTokens,
-		counted: true}
+		counted: true, split: split}
 	m.pending++
 	m.windows = append(m.windows, s.reqs[reqID])
 }
@@ -207,6 +212,20 @@ func (s *Scheduler) SeatEngineOfRequest(reqID string) (string, bool) {
 		return "", false
 	}
 	return engine, true
+}
+
+// SplitOfRequest is the group-split-pd-decider's one question (disaggregation): is this released
+// request its thread's cold ENTRY, to be prefilled on a prefill pod? known is false for a request the
+// group does not track (anonymous, a pre-capacity pass-through, or already settled): the decider then
+// keeps it local.
+func (s *Scheduler) SplitOfRequest(reqID string) (split, known bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.reqs[reqID]
+	if !ok || reqID == "" {
+		return false, false
+	}
+	return rec.split, true
 }
 
 // threadOfRequest is the ONE resolution the scoped hooks go through: the thread a

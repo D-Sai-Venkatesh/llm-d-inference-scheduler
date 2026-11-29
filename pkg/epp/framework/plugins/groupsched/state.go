@@ -86,6 +86,12 @@ type thread struct {
 	// released EXACTLY once, at the first of: prefill complete, any termination, unseat.
 	coldEntry int64
 	coldDone  bool
+	// splitPending (disaggregation): this seat was an ENTRY whose local prefill exceeded
+	// localPrefillTokens, so the thread's NEXT released request is the one prefilled on a prefill pod;
+	// release moves the mark onto that request's record and clears it here. splitTokens is the local
+	// prefill the verdict was taken on.
+	splitPending bool
+	splitTokens  int64
 	// windows are this thread's released-but-not-yet-at-a-pod records, so the END of a turn can
 	// expire its own dead windows without scanning the whole record map: a window stops counting
 	// when it outlives S, which is a fact about TIME, not about whether a pass has run since.
@@ -173,6 +179,9 @@ type reqRec struct {
 	queueWait       time.Duration
 	predictedCached int64
 	promptTokens    int64
+	// split (disaggregation): this request is its thread's cold ENTRY and is prefilled on a prefill
+	// pod. The group-split-pd-decider reads it (SplitOfRequest); nothing else does.
+	split bool
 }
 
 // waiter is one head in the SHARED waiter queue.

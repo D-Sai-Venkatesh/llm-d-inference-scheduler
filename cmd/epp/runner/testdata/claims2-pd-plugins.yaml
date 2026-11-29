@@ -1,0 +1,185 @@
+# epp-cm/t2l-q8-lru-strict-claims-pd-2eng-plugins.yaml (P/D ARM = claims2 + disaggregation cold-entries) - build gsch-2level-pd.
+# ONE policy change vs t2l-q8-lru-strict-claims-2eng-plugins.yaml (claims2, sha 5e02368d): the group's two disaggregation keys
+# (below victimOldestDispatch). The rest is P/D wiring: the decode-filter and prefill-filter, a token-load scorer
+# (prefill profile ONLY), the group-split-pd-decider reading the group's seat-time verdict, and the disagg-profile-handler
+# with a decode and a prefill profile. The group's Filter is injected into BOTH profiles by the loader (it occupies the
+# detector slot): it pins the seat in the decode profile and steps aside in the prefill profile. Design:
+# explore/group-pd/GROUP-PD-FIT-2026-11-28.md (9).
+# localPrefillTokens = the decode engines' --max-num-batched-tokens (8192, engine env VLLM_MAX_NUM_BATCHED_TOKENS).
+#
+# Derived from claims2:
+# epp-cm/t2l-q8-lru-strict-claims-2eng-plugins.yaml (2-ENGINE ARM = arm C + claimOrder compute) — the GSCH-CORE chain on the LRU-ROOM build (gsch-2level-lru).
+# Derived from runs/onepod-quartet-90m/group-c96-mixed-4h/epp-plugins.yaml (the banked group arm).
+#
+# The chain audit is docs/gsch-core/README.md §1 of the build repo
+# (builds/epp-otel-fc-core/docs/gsch-core). Only what can be shown to be INERT, or
+# what the policy actually reads, survives:
+#
+#   branch-identity   WHO    — it produces the derived branch id = the queue key
+#   token-producer    (datalayer) — PreRequest fails closed without it; the block
+#                       keys come from it; its backend is the vLLM render sidecar
+#   group-scheduler   WHO (Pick) + WHERE (its own Filter) + the pool gate (its own
+#                       SaturationDetector) — all three answer from one state
+#
+# REMOVED, on purpose (each would be an input to a decision we cannot prove inert):
+#   agent-identity           never decides when branch-identity is present
+#   token-load-scorer        it ORDERS a pass-through (unseated) request
+#   inflight-load-producer   feeds the stock detector's credit; our detector never reads it
+#   utilization-detector     replaced in the saturationDetector slot by `group`
+#   session-affinity-filter  the core pins with its OWN Filter; two pins = two authorities
+#
+# DETECTOR IDENTITY (the loader's trap): flowControl.saturationDetector MUST name
+# `group`. The loader FABRICATES the stock utilization-detector when the slot names
+# nothing, and it injects whatever occupies the slot into every profile as a Filter
+# — so a core arm that forgot this line would run the stock gate AND lose the pin.
+# The plugin echoes which state it is in at startup and announces a DETECTOR
+# CONFLICT if a second SaturationDetector is configured.
+#
+# The profile lists no plugin: the loader injects the group Filter (it occupies the
+# detector slot) and the default max-score picker. Filters run before scorers and
+# the picker regardless of list order (scheduler_profile.go addPlugins sorts by
+# interface), so the injected position is not a correctness question.
+apiVersion: llm-d.ai/v1alpha1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+# Identity (BRANCH_PLUGIN=1): derives the fairness id from the request
+# BODY before admission.
+#   SHADOW arm - the client also sends x-llm-d-inference-fairness-id, so the
+#   explicit id is already set at assembly and wins: this plugin derives,
+#   resolves and counts, and must show thread_explicit_override_total == the
+#   request count (anything else was not a shadow run).
+#   LIVE arm (stage 1+) - no fairness header, so the derived id IS the queue key.
+- type: thread-identity
+  parameters:
+    blockSizeTokens: 64
+    forkOnBusy: true
+    stickyBusyGuard: true
+    retryRule: false
+    logRequests: true
+    logHeaders: false
+    markerTtlSeconds: 9300
+    tokenProducer:
+      modelName: Qwen/Qwen3-30B-A3B-Thinking-2507
+      vllm:
+        url: http://localhost:8000
+- type: token-producer
+  parameters:
+    modelName: Qwen/Qwen3-30B-A3B-Thinking-2507
+    vllm:
+      url: http://localhost:8000
+# Empty for a core arm (AFFINITY_FILTER=0): the policy's own Filter pins the seat.
+
+- type: group-scheduler
+  name: group
+  parameters:
+    groupBudgetFraction: 0.95
+    quantum: 8
+    tierCapacityTokens: 5592405
+    tierBudgetFraction: 0.95
+    # LRU-ROOM build (gsch-2level-lru): a seat must not evict a seated thread's CPU-tier blocks.
+    # Changed vs the banked group arm: idleSeconds 5 -> 15; cpuResidencyProducer + its producer
+    # REMOVED (the group owns its tier index); the six keys below are new.
+    idleSeconds: 15
+
+    inFlightCap: 64
+    # the engine's KV block size (must match --block-size on the decode)
+    blockSizeTokens: 64
+    inflightReapSeconds: 9300
+    # the group's OWN CPU-tier model: one 87,381-block LRU per engine (5592405/64), touched at every
+    # dispatch, recorded at every seat; it is also placement's residency read
+    ownTierIndex: true
+    # DISPLACE arm: a head seats only when write <= room, where room = free + the blocks at the LRU tail
+    # of non-members AND of ELIGIBLE members (quantum-complete or idle), up to the first block of a
+    # NON-eligible member; the eligible members whose blocks the seat's write pushes out are rotated
+    # out at once (exit reason "displaced"). No forced seat (roomHoldMaxSeconds 0), no room-driven
+    # rotation. The cold-entry valve is OFF.
+    roomGate: false
+    roomReserveTokens: 0
+    roomHoldMaxSeconds: 0
+    roomDisplace: false
+    # shared admission queue: NEWCOMERS FIRST (a thread's first turn before returners, then oldest first) —
+    # the tail analysis (LRU-WAVE-TAIL-ANALYSIS-2026-11-26.md) found plain oldest-first drove the first-turn tail
+    newcomersFirst: true
+    # FAIR ROTATION arm (vs NF-q8: only this key). Who leaves = one rule. Eligible = quantum done (8 turns
+    # this stay, or running the 8th past its first token) or idle. Budget: idle first, then quantum-done by
+    # the LONGEST TIME IN THE GROUP since joining. Room = free + non-member + idle + removed; a held head
+    # removes only the member at the bottom, and only if eligible — else it waits. Removed = out at once
+    # (seat budget freed; an in-flight request finishes). Exclusive with the older rotation switches.
+    fairRotation: true
+    # UNGATED COST-FAIR (vs the gated cost-fair CM: roomGate + roomDisplace false — the CPU-warm group's admission,
+    # the cold valve OFF). COST-FAIR ROTATION: Among quantum-done members the victim is the
+    # highest seat time ÷ cost; cost = blocks only it holds among staying members + staying blocks the head's write
+    # evicts from the tier tail anyway − those it alone holds there. Idle members still first. No constant.
+    costFairRotation: true
+    # COLD VALVE OFF: admission is the budget alone (as under the room gate). The valve charged warm returners as cold
+    # and only concentrated the waiting; vLLM schedules what fits its KV and chunks prefills itself.
+    coldValveOff: true
+    # ARM C — THE STRICT RULE (vs arm B's CM: only this key). Order of the seated members' queued turns at the
+    # dispatch gate: the member served longest ago goes first (the router's last dispatch of it in this stay; the
+    # first turn of a stay first of all; ties by arrival) — unless its write (its prompt beyond the tier-resident
+    # prefix) would evict blocks of a protectable queued member (inside its quantum; anyone while nobody waits
+    # outside) AND serving that member first is a net save (its blocks in the danger zone > the queued blocks its
+    # own write would evict that the candidate's write spares); then that member goes first. No constant; no bound.
+    # Needs ownTierIndex. Proof it fires: dispatch_overtakes_total{order}, protect_first_total{outcome},
+    # protect_first_blocks_total, protect_streak, protect_streak_seconds.
+    leastRecentlyServed: true
+    # 2-ENGINE ARM (vs arm C's CM: only this key). ONE BLOCKED HEAD PER ENGINE: each pass walks the shared queue in
+    # order; a waiter that fits an OPEN engine is seated there (greedy); one that fits nowhere keeps its claim
+    # (sticky) or claims the open engine with the fewest tokens to really prefill, then the smallest shortfall
+    # (its cost there − that engine's free budget); victims for it come ONLY from its claim; a claimed engine is
+    # closed to the waiters behind its claimer. One engine = today's admission exactly. Proof: claims_total,
+    # claim_seconds, seated_past_claim_total, claim_victims_elsewhere_total (≈ 0); also protect_skipped_waiting_*,
+    # residency_tokens_given_up_total.
+    claimOrder: "compute"
+    # rotation victim (eligibility unchanged: quantum-complete or idle): the oldest last dispatch
+    victimOldestDispatch: true
+    # P/D UNDER THE GROUP: only decode-role endpoints are engines; a seat entry whose local prefill exceeds
+    # localPrefillTokens (one prefill chunk) is prefilled on a prefill pod, every other request locally.
+    disaggregation: cold-entries
+    localPrefillTokens: 8192
+# P/D wiring. The decode profile's candidates are the group's engines (the same role set); the prefill profile
+# picks the prefill pod with the least queued prompt work.
+- type: decode-filter
+- type: prefill-filter
+- type: token-load-scorer
+- type: max-score-picker
+- type: group-split-pd-decider
+  name: split
+  parameters:
+    groupScheduler: group
+- type: disagg-profile-handler
+  name: pd
+  parameters:
+    deciders:
+      prefill: split
+
+
+schedulingProfiles:
+- name: prefill
+  plugins:
+  - pluginRef: prefill-filter
+  - pluginRef: token-load-scorer
+  - pluginRef: max-score-picker
+- name: decode
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: max-score-picker
+
+
+flowControl:
+  defaultRequestTTL: 0s
+  # THE BAND-LIMIT LINE (config-identity, identical in every arm of a wave):
+  # unbounded by intent, not tuned — see configs/_defaults.env FLOW_MAX_BYTES.
+  # The GLOBAL pair and the BAND's own pair are both set because the band default
+  # (1 GB / 5000) is the bound that actually applies to a queued request.
+  maxBytes: "9223372036854775807"
+  maxRequests: "9223372036854775807"
+  priorityBands:
+  - priority: 0
+    fairnessPolicyRef: group
+    maxBytes: "9223372036854775807"
+    maxRequests: "9223372036854775807"
+  saturationDetector:
+    pluginRef: group

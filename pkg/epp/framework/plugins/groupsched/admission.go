@@ -515,6 +515,9 @@ func (s *Scheduler) seat(g *engineGroup, w *waiter, coldTokens int64, now time.T
 		predictedCached: g.index.CachedTokens(w.chains),
 		promptTokens:    PromptTokens(w.chains),
 	}
+	// THE P/D VERDICT IS TAKEN HERE TOO, for the same reason: before the seat reserves anything, the
+	// engine's resident prefixes are what the placement just read.
+	split, localTokens := s.splitVerdict(g, w, coldTokens)
 	trySeat := g.index.TrySeat
 	if s.cfg.FairRotation {
 		trySeat = g.index.TrySeatStay // the same side freeBudget measures
@@ -544,6 +547,8 @@ func (s *Scheduler) seat(g *engineGroup, w *waiter, coldTokens int64, now time.T
 		headChains:   w.chains,
 		headReturner: w.returner,
 		seatObs:      &seatObs,
+		splitPending: split,
+		splitTokens:  localTokens,
 	}
 	// EVERY entry carries a cold charge (in tokens), CAPPED at the engine's own stagger cap: the
 	// valve's job is to serialise cold prefills inside the budget's headroom, not to account the
@@ -562,11 +567,40 @@ func (s *Scheduler) seat(g *engineGroup, w *waiter, coldTokens int64, now time.T
 	s.metrics.ObserveEntry(engineLabel(g.id), waitKind, now.Sub(w.since).Seconds())
 	// the fields a run's forensics need: thread id, wire id, engine (the Event's own field), the
 	// seat kind, the wait, and the arrival the wait is measured from
-	s.recordEvent("SEAT", w.id, fmt.Sprintf("kind=%s wait=%.3f fairness_id=%s wire_id=%s since=%s",
+	detail := fmt.Sprintf("kind=%s wait=%.3f fairness_id=%s wire_id=%s since=%s",
 		eventKind, now.Sub(w.since).Seconds(), fairnessOrNone(w.fairnessID), fairnessOrNone(w.wireID),
-		w.since.UTC().Format(time.RFC3339Nano)), now)
+		w.since.UTC().Format(time.RFC3339Nano))
+	if s.disaggregated() {
+		// with disaggregation off the event text is today's, byte for byte
+		detail += fmt.Sprintf(" split=%t local_tokens=%d", split, localTokens)
+		s.metrics.ObserveDisaggEntry(engineLabel(g.id), waitKind, split, localTokens)
+	}
+	s.recordEvent("SEAT", w.id, detail, now)
 	g.threads[w.id] = m
 	return true
+}
+
+// disaggregated reports whether P/D under the group is on (Disaggregation "cold-entries").
+func (s *Scheduler) disaggregated() bool {
+	return s.cfg.Disaggregation == DisaggColdEntries
+}
+
+// splitVerdict is the P/D decision for one seat ENTRY, taken where the seat is: the tokens this engine
+// would REALLY prefill for the head — its prompt beyond the LARGER of the engine's two resident
+// prefixes: the seated blocks (coldTokens, the placement's own cost) and the CPU tier's leading run
+// (the residency read; absent → the seated blocks alone) — against the engine's prefill chunk. Over the
+// chunk → split: the prefill moves to a prefill pod. The decode engine pulls the prompt beyond its GPU
+// hit, so a split head's CPU-resident part is recomputed there, not loaded: the chunk bound keeps every
+// head whose tier holds most of it local. Off → (false, 0), and no read is made.
+func (s *Scheduler) splitVerdict(g *engineGroup, w *waiter, coldTokens int64) (bool, int64) {
+	if !s.disaggregated() {
+		return false, 0
+	}
+	local := max(coldTokens, 0)
+	if resident := s.residentTokens(w.chains, []*engineGroup{g}); resident != nil {
+		local = min(local, physCold(PromptTokens(w.chains), resident, 0))
+	}
+	return local > s.cfg.LocalPrefillTokens, local
 }
 
 // ---- PLACEMENT ---------------------------------------------------------------

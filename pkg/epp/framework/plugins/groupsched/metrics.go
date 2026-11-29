@@ -93,6 +93,11 @@ type groupMetrics struct {
 	claimVictimsEls *prometheus.CounterVec
 	seatedPastClaim *prometheus.CounterVec
 	tokensGivenUp   *prometheus.CounterVec
+	// disaggregation (registered only when it is on, so an off run's metric surface is today's):
+	// every seat entry's verdict, and the local prefill the split ones moved to the prefill pods.
+	disagg            bool
+	disaggEntries     *prometheus.CounterVec
+	disaggSplitTokens *prometheus.CounterVec
 }
 
 // subsystem namespaces every series (llm_d_epp_group_*).
@@ -104,7 +109,7 @@ var engineLabels = []string{"engine"}
 // newPluginMetrics is the metric surface, built on the plugin: the gauges are rendered from a
 // Snapshot at scrape time and capacity_missing from the plugin's known endpoints.
 func newPluginMetrics(r *GroupScheduler) *groupMetrics {
-	return &groupMetrics{sched: r.sched, gauges: newStateGauges(r)}
+	return &groupMetrics{sched: r.sched, gauges: newStateGauges(r), disagg: r.cfg.Disaggregation != ""}
 }
 
 // register creates every series and installs the global zero series (the pre-capacity dispatch label
@@ -222,7 +227,7 @@ func (g *groupMetrics) register(reg prometheus.Registerer) error {
 	for _, kind := range anomalyKinds {
 		g.anomalies.WithLabelValues(kind).Add(0)
 	}
-	for _, c := range []prometheus.Collector{g.gauges,
+	collectors := []prometheus.Collector{g.gauges,
 		g.exits, g.entryWait, g.served, g.queueWait, g.predictedCached, g.dispatchedPrompt,
 		g.affinityViolations, g.engineGone, g.coldValveHeld, g.anomalies, g.runGateHeld,
 		g.residencyPlacements, g.residencySeatTokens,
@@ -230,7 +235,17 @@ func (g *groupMetrics) register(reg prometheus.Registerer) error {
 		g.roomHold, g.roomBlocker, g.qdDeferred, g.qlMarks, g.stayTurns, g.staySeconds, g.stayBlocks, g.fairTailSaved, g.sizeWaitOver,
 		g.protect, g.protectBlocks, g.protectStreak, g.protectStreakS,
 		g.protectSkipped, g.protectSkippedB, g.claims, g.claimSeconds, g.claimVictimsEls, g.seatedPastClaim, g.tokensGivenUp,
-	} {
+	}
+	if g.disagg {
+		g.disaggEntries = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: subsystem, Name: "disagg_entries_total",
+			Help: "seat entries by kind (new = a first turn, reentry = a returning thread) and P/D verdict (split = prefilled on a prefill pod, local = on its seat engine)"},
+			[]string{"engine", "kind", "verdict"})
+		g.disaggSplitTokens = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: subsystem, Name: "disagg_split_local_tokens_total",
+			Help: "the local prefill (prompt beyond the engine's larger resident prefix, at the seat) of every SPLIT entry: the prefill moved off this decode engine"},
+			engineLabels)
+		collectors = append(collectors, g.disaggEntries, g.disaggSplitTokens)
+	}
+	for _, c := range collectors {
 		if err := reg.Register(c); err != nil {
 			// A SECOND instantiation in one process (a config reload, or a second plugin config in the
 			// same test binary) must not fail startup: the series exist and belong to the first
@@ -268,6 +283,15 @@ func (g *groupMetrics) preInstantiateEngine(engine string) {
 	}
 	for _, reason := range exitReasons {
 		g.exits.WithLabelValues(label, reason).Add(0)
+	}
+	// the P/D zero series (disaggregation): an engine that never split must read as a 0
+	if g.disaggEntries != nil {
+		for _, kind := range []string{"new", "reentry"} {
+			for _, verdict := range []string{"split", "local"} {
+				g.disaggEntries.WithLabelValues(label, kind, verdict).Add(0)
+			}
+		}
+		g.disaggSplitTokens.WithLabelValues(label).Add(0)
 	}
 	// the room gate's zero series: a gate that never fired must read as a 0, not as nothing
 	if g.roomHeld != nil {
@@ -388,6 +412,19 @@ func (g *groupMetrics) ObserveSeatedPastClaim(engine string) {
 		return
 	}
 	g.seatedPastClaim.WithLabelValues(engine).Inc()
+}
+
+// ObserveDisaggEntry counts one seat entry's P/D verdict (disaggregation), and a split one's local prefill.
+func (g *groupMetrics) ObserveDisaggEntry(engine, kind string, split bool, localTokens int64) {
+	if g == nil || g.disaggEntries == nil {
+		return
+	}
+	verdict := "local"
+	if split {
+		verdict = "split"
+		g.disaggSplitTokens.WithLabelValues(engine).Add(float64(localTokens))
+	}
+	g.disaggEntries.WithLabelValues(engine, kind, verdict).Inc()
 }
 
 // ObserveTokensGivenUp adds the prompt tokens a seat gave up versus the warmest engine.

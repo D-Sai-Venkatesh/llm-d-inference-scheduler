@@ -505,8 +505,21 @@ func TestFilterWithDisaggregationOn(t *testing.T) {
 		"the prefill profile, group last: the prefill pods pass")
 	require.Equal(t, []string{seat, "ns/p1", "ns/p2"}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{d1, d2, p1, p2})),
 		"the prefill profile, group first: the seat and the prefill pods pass (the prefill-filter then drops the seat)")
-	require.Equal(t, []string{"ns/p1"}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{mixed, p1})),
-		"a mixed pod that is not the seat is an engine, not a prefill candidate")
+	seatEP := d1
+	if seat == "ns/d2" {
+		seatEP = d2
+	}
+	require.Equal(t, []string{seat, "ns/p1"}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{seatEP, mixed, p1})),
+		"with the seat present, a mixed pod that is not the seat is an engine: it is not kept as a prefill candidate")
+	require.Equal(t, []string{"ns/m1", "ns/p1"}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{mixed, p1})),
+		"with the seat absent everything passes, as without disaggregation (mixed pods are prefill-capable to the prefill-filter: keep roles disjoint)")
+	d3 := ep("d3", bylabel.RoleDecode)
+	other := ep("d2", bylabel.RoleDecode)
+	if seat == "ns/d2" {
+		other = ep("d1", bylabel.RoleDecode)
+	}
+	require.Len(t, gs.Filter(ctx, req, []fwksched.Endpoint{other, d3, p1}), 3,
+		"the seat absent (this Filter listed before the decode-filter): everything passes, as without disaggregation")
 	unseated := &fwksched.InferenceRequest{RequestID: "nobody"}
 	require.Len(t, gs.Filter(ctx, unseated, []fwksched.Endpoint{d1, d2}), 2, "an unseated request passes through")
 }
@@ -522,6 +535,9 @@ func TestRelabelToPrefillStopsBeingAnEngine(t *testing.T) {
 	require.Equal(t, 3, gs.sched.prefillPods)
 	require.NoError(t, gs.Extract(context.Background(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: roleEndpoint("pre", bylabel.RolePrefill)}))
 	require.Equal(t, 2, gs.sched.prefillPods)
+	add(t, gs, roleEndpoint("encpre", bylabel.RoleDecode)) // relabelled the other way: an engine, no longer a prefill pod
+	require.Equal(t, 1, gs.sched.prefillPods)
+	require.Equal(t, []string{"ns/encpre", "ns/mix"}, gs.knownEndpoints())
 }
 
 // A prefill endpoint's block size is checked once against this policy's: the KV it computes lands in the
@@ -529,14 +545,15 @@ func TestRelabelToPrefillStopsBeingAnEngine(t *testing.T) {
 func TestPrefillBlockSizeIsChecked(t *testing.T) {
 	gs := pdPlugin(t, true)
 	good, bad := roleEndpoint("good", bylabel.RolePrefill), roleEndpoint("bad", bylabel.RolePrefill)
-	add(t, gs, good, bad)
+	enc := roleEndpoint("enc", bylabel.RoleEncode) // not a prefill pod: never checked, never counted
+	add(t, gs, good, bad, enc)
 	withBlocks := func(e *fwkdl.ModelServer, size int) fwkdl.Endpoint {
 		m := fwkdl.NewMetrics()
 		m.CacheBlockSize, m.CacheNumBlocks = size, 1000
 		return fwkdl.NewEndpoint(e.GetMetadata(), m)
 	}
 	for i := 0; i < 3; i++ { // the detector calls this ~once a millisecond: each endpoint is checked once
-		gs.learnFromCandidates([]fwkdl.Endpoint{withBlocks(good, gs.cfg.BlockSizeTokens), withBlocks(bad, 32)})
+		gs.learnFromCandidates([]fwkdl.Endpoint{withBlocks(good, gs.cfg.BlockSizeTokens), withBlocks(bad, 32), withBlocks(enc, 32)})
 	}
 	require.Equal(t, 1, gs.prefillMismatch, "the 32-token prefill endpoint, once")
 	require.Empty(t, gs.knownEndpoints(), "and neither becomes an engine")
@@ -551,4 +568,66 @@ func TestPreRequestNeverLearnsAPrefillPod(t *testing.T) {
 		ProfileResults: map[string]*fwksched.ProfileRunResult{"decode": {TargetEndpoints: []fwksched.Endpoint{pre}}}}
 	require.NoError(t, gs.PreRequest(context.Background(), &fwksched.InferenceRequest{RequestID: "r"}, result))
 	require.Empty(t, gs.knownEndpoints())
+}
+
+// The CPU-tier prefix beyond the GPU-seated one is the waste: with a seated prefix AND a longer tier
+// prefix, the waste is the difference, not the whole tier prefix.
+func TestSplitWasteIsTheTierBeyondTheSeated(t *testing.T) {
+	s := pdSched(t, pdConfig())
+	s.SetResidency(residentOn(map[string]string{"x": "a"})) // x's keys are on a's tier
+	var detail string
+	s.onEvent = func(ev Event) {
+		if ev.Kind == "SEAT" {
+			detail = ev.Detail
+		}
+	}
+	sib := headN("sib", 0, time.Second, chain("x", 10)) // a seated thread holds x's first 10 blocks on the GPU
+	releaseHead(t, s, sib)
+	s.AtPod(sib.ReqID, "", epoch)
+	// 50 blocks: 10 GPU-seated, 30 on the tier (incl. those 10), 20 new. local = 20 blocks; the tier beyond the GPU = 20
+	h := Head{Thread: "h", ReqID: "h#0", Arrival: epoch.Add(-time.Second), Chains: chainWithPrefix("x", 30, "h", 20), Returner: true}
+	releaseHead(t, s, h)
+	split, known := s.SplitOfRequest(h.ReqID)
+	require.True(t, known)
+	require.True(t, split, "the split saves 1,280 and recomputes 1,280 (the tier's 20 blocks beyond the seated 10)")
+	require.Contains(t, detail, "verdict=split local_tokens=1280 tier_only_tokens=1280")
+}
+
+// A prefill endpoint is checked once it reports its geometry; a delete forgets the check.
+func TestPrefillBlockSizeCheckWaitsForGeometry(t *testing.T) {
+	gs := pdPlugin(t, true)
+	bad := roleEndpoint("bad", bylabel.RolePrefill)
+	add(t, gs, bad)
+	scrape := func(size int) {
+		m := fwkdl.NewMetrics()
+		m.CacheBlockSize, m.CacheNumBlocks = size, 1000
+		gs.learnFromCandidates([]fwkdl.Endpoint{fwkdl.NewEndpoint(bad.GetMetadata(), m)})
+	}
+	scrape(0)
+	require.Equal(t, 0, gs.prefillMismatch, "no geometry yet: no verdict, and no false mismatch")
+	scrape(32)
+	require.Equal(t, 1, gs.prefillMismatch)
+	require.NoError(t, gs.Extract(context.Background(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: bad}))
+	add(t, gs, bad)
+	scrape(32)
+	require.Equal(t, 2, gs.prefillMismatch, "a re-added endpoint is checked again")
+}
+
+// The P/D zero series exist from the engine's first scrape: a verdict never taken reads as 0, not as absent.
+func TestDisaggZeroSeries(t *testing.T) {
+	gs := pdPlugin(t, true)
+	reg := prometheus.NewRegistry()
+	require.NoError(t, gs.metrics.register(reg))
+	require.NoError(t, gs.sched.SetNumBlocksFor("a", 64, 1000))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	series := map[string]int{}
+	for _, f := range families {
+		if strings.Contains(f.GetName(), "disagg") {
+			series[f.GetName()] = len(f.GetMetric())
+		}
+	}
+	require.Equal(t, 6, series["llm_d_epp_group_disagg_entries_total"], "2 kinds x 3 verdicts")
+	require.Equal(t, 1, series["llm_d_epp_group_disagg_split_local_tokens_total"])
+	require.Equal(t, 1, series["llm_d_epp_group_disagg_split_prompt_tokens_total"])
 }

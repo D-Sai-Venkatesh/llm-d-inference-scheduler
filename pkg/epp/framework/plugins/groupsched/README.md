@@ -249,8 +249,10 @@ With `disaggregation` on, only decode-role endpoints become engines (`llm-d.ai/r
 pod never takes a seat, and a decode pod relabelled to prefill stops being one. The loader injects this
 plugin's Filter into every profile (it occupies the detector slot). The Filter pins the seat among the
 decode-role candidates and never removes a candidate that does not serve decode, so the prefill profile
-keeps its prefill pods in any plugin order. Keep the roles disjoint: a mixed `prefill-decode` pod is an
-engine, never a prefill target for another engine's split.
+keeps its prefill pods in any plugin order; when the seat is not among the candidates, the whole set
+passes through, as without disaggregation. Keep the roles disjoint: a mixed `prefill-decode` pod is an
+engine, and the stock `prefill-filter` also counts it prefill-capable, so it can be picked to prefill
+another engine's split.
 
 ```yaml
 - type: group-scheduler

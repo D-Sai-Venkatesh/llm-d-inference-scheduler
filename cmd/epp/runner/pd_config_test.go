@@ -91,6 +91,6 @@ func loadClaims2PD(t *testing.T, cfg []byte, deciderName string) {
 	require.Contains(t, profiles["decode"], "decode-filter")
 	require.Contains(t, profiles["decode"], "group", "the detector's Filter pins the seat in the decode profile")
 	require.Contains(t, profiles["prefill"], "prefill-filter")
-	require.Contains(t, profiles["prefill"], "group", "and is injected into the prefill profile, where it steps aside")
+	require.Contains(t, profiles["prefill"], "group", "and is injected into the prefill profile, where it never removes a prefill pod")
 	require.NotContains(t, profiles["decode"], "token-load-scorer", "the decode pick is the seat, not a load score")
 }

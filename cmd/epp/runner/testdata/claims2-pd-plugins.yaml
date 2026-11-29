@@ -3,7 +3,7 @@
 # (below victimOldestDispatch). The rest is P/D wiring: the decode-filter and prefill-filter, a token-load scorer
 # (prefill profile ONLY), the group-split-pd-decider reading the group's seat-time verdict, and the disagg-profile-handler
 # with a decode and a prefill profile. The group's Filter is injected into BOTH profiles by the loader (it occupies the
-# detector slot): it pins the seat in the decode profile and steps aside in the prefill profile. Design:
+# detector slot): it pins the seat in the decode profile and never removes a prefill pod. Design:
 # explore/group-pd/GROUP-PD-FIT-2026-11-28.md (9).
 # localPrefillTokens = the decode engines' --max-num-batched-tokens (8192, engine env VLLM_MAX_NUM_BATCHED_TOKENS).
 # AUTO-CREATED by the runner (not listed here): inflight-load-producer (the token-load scorer's input, prefill profile only)

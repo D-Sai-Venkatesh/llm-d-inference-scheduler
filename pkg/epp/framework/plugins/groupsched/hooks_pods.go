@@ -335,20 +335,21 @@ func servesPrefillOnly(md *fwkdl.EndpointMetadata) bool {
 // this policy's: the KV it computes is pulled into the decode engines' blocks. A mismatch is logged
 // loudly; the endpoint is not ours to refuse (the prefill profile picks it).
 func (r *GroupScheduler) checkPrefillBlockSize(key string, m *fwkdl.Metrics) {
+	if m == nil || m.CacheBlockSize <= 0 {
+		return // the geometry has not arrived: check on a later scrape
+	}
 	r.capMu.Lock()
 	_, isPrefill := r.prefillEps[key]
 	_, done := r.prefillChecked[key]
-	r.capMu.Unlock()
-	if !isPrefill || done || m == nil || m.CacheBlockSize <= 0 {
-		return
+	mismatch := isPrefill && !done && m.CacheBlockSize != r.cfg.BlockSizeTokens
+	if isPrefill && !done {
+		r.prefillChecked[key] = struct{}{} // checked and marked in ONE section: concurrent scrapes count it once
+		if mismatch {
+			r.prefillMismatch++
+		}
 	}
-	r.capMu.Lock()
-	r.prefillChecked[key] = struct{}{}
 	r.capMu.Unlock()
-	if m.CacheBlockSize != r.cfg.BlockSizeTokens {
-		r.capMu.Lock()
-		r.prefillMismatch++
-		r.capMu.Unlock()
+	if mismatch {
 		r.logger.V(logutil.DEFAULT).Info("group-scheduler: PREFILL BLOCK SIZE MISMATCH — a prefill endpoint's KV block size differs from this policy's; its transfers to the decode engines will not line up",
 			"endpoint", key, "prefillBlockSize", m.CacheBlockSize, "blockSizeTokens", r.cfg.BlockSizeTokens)
 	}

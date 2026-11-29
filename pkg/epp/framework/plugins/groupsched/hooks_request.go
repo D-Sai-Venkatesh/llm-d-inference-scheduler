@@ -116,6 +116,7 @@ func (r *GroupScheduler) Filter(_ context.Context, request *fwksched.InferenceRe
 		return pods
 	}
 	out := make([]fwksched.Endpoint, 0, 1)
+	seatFound := false
 	for _, p := range pods {
 		if p == nil {
 			continue
@@ -123,16 +124,18 @@ func (r *GroupScheduler) Filter(_ context.Context, request *fwksched.InferenceRe
 		md := p.GetMetadata()
 		switch {
 		case endpointKey(md) == engine:
+			seatFound = true
 			out = append(out, p)
 		case r.cfg.disaggregated() && md != nil && !servesDecode(md):
 			// THE PREFILL PROFILE (disaggregation). The loader injects the detector's Filter into EVERY
 			// profile: the pin applies to the decode-role candidates only, so a prefill pod is never
-			// filtered here, whatever the profile's order (the decode-filter has already removed them in the
-			// decode profile; the prefill-filter removes the seat in the prefill profile).
+			// filtered here (the prefill-filter removes the seat in the prefill profile). With the seat
+			// absent the whole set passes through, as without disaggregation: a decode profile that lists
+			// this Filter before the decode-filter must still reach the other decode engines.
 			out = append(out, p)
 		}
 	}
-	if len(out) == 0 {
+	if !seatFound {
 		// the seat engine is not a candidate: pass through and let the observed endpoint win
 		// (PreRequest rebinds + counts the violation).
 		r.logger.V(logutil.DEBUG).Info("group-scheduler: FILTER PASS-THROUGH — the seat engine is not a candidate; passing every candidate through (the observed endpoint wins the rebind)",

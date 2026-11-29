@@ -173,6 +173,11 @@ type Config struct {
 // LocalPrefillTokens.
 const DisaggColdEntries = "cold-entries"
 
+// disaggregated reports whether P/D under the group is on (validate admits only "" and DisaggColdEntries).
+func (c Config) disaggregated() bool {
+	return c.Disaggregation == DisaggColdEntries
+}
+
 // defaultConfig is what a config that omits every key gets: the shipped arm's own numbers.
 func defaultConfig() Config {
 	return Config{

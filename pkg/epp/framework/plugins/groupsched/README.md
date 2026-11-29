@@ -114,7 +114,7 @@ The producer must model the tier: `autoTune: false`, `blockSizeTokens` equal to 
 | `roomHoldMaxSeconds` | float | `90` | The room gate's last resort: a head held this long (from its first room-held pass) is seated anyway. |
 | `newcomersFirst` | bool | `true` | Shared queue order: a thread's first turn before returning threads, then oldest. `false` = oldest first for every head. |
 | `victimOldestDispatch` | bool | `false` | Rotation victims (eligibility unchanged) ordered by the oldest last dispatch instead of queued-turn-first then earliest-seated. |
-| `disaggregation` | string | `""` | P/D under the group: `"cold-entries"` splits a seat entry whose local prefill exceeds `localPrefillTokens` onto a prefill pod (see [Prefill/decode disaggregation](#prefilldecode-disaggregation)). `""` = off, today's behaviour exactly. Requires `coldValveOff`, no `roomGate`, and a residency read when there is a CPU tier. |
+| `disaggregation` | string | `""` | P/D under the group: `"cold-entries"` prefills a seat entry on a prefill pod when its local prefill exceeds `localPrefillTokens` and is at least the CPU-tier prefix a split would recompute (see [Prefill/decode disaggregation](#prefilldecode-disaggregation)). `""` = off, today's behaviour exactly. Requires `coldValveOff`, no `roomGate`, and a residency read when there is a CPU tier. |
 | `localPrefillTokens` | int | `0` | With `disaggregation`: the decode engines' prefill chunk (vLLM `--max-num-batched-tokens`). An entry whose local prefill fits one chunk stays local. Required by, and only read by, `disaggregation`. |
 
 The parameters are decoded **strictly**: an unknown key fails the startup instead of being ignored.
@@ -219,8 +219,9 @@ All series are under `llm_d_epp_group_`. Gauges are rendered at scrape from one 
 | `tier_seated_evictions_total` | counter | `engine`, `cause` | seated (staying) blocks a tier-index write evicted — the in-group loss the gate prevents, in the index's model | ≈ 0 with the gate (a `dispatch` residue is per-turn deltas) |
 | `tier_predicted_cached_tokens_total` / `tier_dispatched_prompt_tokens_total` | counter | `engine` | the own index's prediction at dispatch (before the touch) and its denominator | ratio ≈ the engine's own cached share |
 | `tier_index_blocks` | gauge | `engine` | blocks held by the own tier index | ≤ capacity |
-| `disagg_entries_total` | counter | `engine`, `kind`, `verdict` | seat entries (`new`, `reentry`) by P/D verdict (`split` = prefilled on a prefill pod, `local`); only with `disaggregation` | split ≈ cold entries |
+| `disagg_entries_total` | counter | `engine`, `kind`, `verdict` | seat entries (`new`, `reentry`) by P/D verdict (`split` = prefilled on a prefill pod, `local`, `no-prefill` = it would split but no dedicated prefill pod is known); only with `disaggregation` | split ≈ cold entries; no-prefill 0 once the prefill pods are up |
 | `disagg_split_local_tokens_total` | counter | `engine` | the local prefill the split entries moved off this decode engine, as measured at the seat; only with `disaggregation` | — |
+| `disagg_split_prompt_tokens_total` | counter | `engine` | the prompt tokens of the split entries: at most what the prefill pods computed and the engine pulled; only with `disaggregation` | ≥ the local sum; the gap is the split entries' resident prefixes |
 
 **Anomaly kinds.** `no_tokens_head` — one Pick **pass** saw a thread head with no rendered tokens, so it could not be seated or charged; a render failure, and a rate rather than a request count. `no_request_id` — a turn was released for a request with no id; a boundary guard, 0 in practice because the router assigns every request one. `reaped_inflight` / `reaped_window` — a request (or a released window) outlived the reap and had to be closed by it. They are the signals that a termination was never reported, and **`reaped_window` can be non-zero without anything being wrong**: two framework paths (a head finalised but not swept, and a dispatch whose candidate set came back empty after admission) leave a released request with no later hook, so its window simply ages out and the reap closes it. Read them as "how many records the framework did not come back for", not as a leak.
 
@@ -230,17 +231,26 @@ All series are under `llm_d_epp_group_`. Gauges are rendered at scrape from one 
 
 A seat **is** KV residency on one decode engine, and every later turn of a seated thread prefills a few
 tokens on top of KV that already lives there. So the group splits only the requests that bring no KV:
-a seat **entry** (a thread's first turn, or a returner re-seated) whose *local prefill* — its prompt
-beyond the larger of the engine's seated-block prefix and its CPU tier's resident prefix — exceeds one
-prefill chunk. That request is prefilled on a prefill pod and its KV pulled to the seat engine; every
-other request prefills locally. The verdict is taken at the seat, before the seat reserves anything,
-and rides on the thread's first released request. Everything else — the queue, seats, budgets,
-victims, the quantum — is unchanged.
+a seat **entry** (a thread's first turn, or a returner re-seated). Its *local prefill* is the prompt
+beyond the larger of the engine's two resident prefixes, the seated blocks and the CPU tier's leading
+run. The entry is prefilled on a prefill pod when the local prefill exceeds one prefill chunk **and** is
+at least the CPU-tier prefix beyond the seated one. That second test exists because the decode engine
+pulls the prompt beyond its GPU hit (one connector loads per request, NIXL first), so a split recomputes
+that tier prefix on the prefill pod instead of loading it: a split must save the decode engine no fewer
+tokens than it throws away. A re-entry whose tier still holds most of its context stays local. While no
+dedicated prefill pod (`llm-d.ai/role` `prefill` or `encode-prefill`) is known, an entry that would split
+stays local and is counted as `no-prefill` (a split would fail its request). The verdict is taken at the
+seat, before the seat reserves anything, and binds to the head request it was taken for. Everything else
+— the queue, seats, budgets, victims, the quantum — is unchanged: a replay with the split on makes the
+same decisions as one with it off.
 
 With `disaggregation` on, only decode-role endpoints become engines (`llm-d.ai/role` `decode`,
 `prefill-decode`, `encode-prefill-decode`, or no role label: the `decode-filter`'s set), so a prefill
-pod never takes a seat. The loader injects this plugin's Filter into every profile (it occupies the
-detector slot): it pins the seat in the decode profile and passes the prefill candidates through.
+pod never takes a seat, and a decode pod relabelled to prefill stops being one. The loader injects this
+plugin's Filter into every profile (it occupies the detector slot). The Filter pins the seat among the
+decode-role candidates and never removes a candidate that does not serve decode, so the prefill profile
+keeps its prefill pods in any plugin order. Keep the roles disjoint: a mixed `prefill-decode` pod is an
+engine, never a prefill target for another engine's split.
 
 ```yaml
 - type: group-scheduler
@@ -271,15 +281,16 @@ detector slot): it pins the seat in the decode profile and passes the prefill ca
 ```
 
 with two profiles: `prefill` = `prefill-filter`, `token-load-scorer`, `max-score-picker`; `decode` =
-`decode-filter`, `max-score-picker`. The startup refuses `disaggregation` without a
-`disagg-profile-handler` and a `group-split-pd-decider` naming this plugin. The runner auto-creates an
+`decode-filter`, `max-score-picker`. The startup refuses `disaggregation` unless a
+`disagg-profile-handler`'s prefill decider is a `group-split-pd-decider` naming this plugin (it cannot see
+the profiles: a missing `prefill` profile makes the handler skip the prefill stage). The runner auto-creates an
 `inflight-load-producer` (the token-load scorer's input) and an `approx-prefix-cache-producer` (the
 handler declares prefix data required for the stock deciders; nothing in this wiring reads it).
 
 The decode engines need a KV connector that pulls from the prefill pods ahead of their CPU tier (vLLM
 `MultiConnector` with `NixlConnector` first: one connector loads per request, so a split entry's
-CPU-resident part is recomputed on the prefill pod, not loaded). That is why the chunk bound keeps
-every entry whose tier holds most of it local.
+CPU-resident part is recomputed on the prefill pod, not loaded). That is the reason for the verdict's
+second test.
 
 ## Trade-offs
 

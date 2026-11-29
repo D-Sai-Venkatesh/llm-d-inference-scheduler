@@ -19,6 +19,7 @@ package runner
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -41,6 +42,15 @@ import (
 func TestClaims2PDRunConfigLoads(t *testing.T) {
 	cfg, err := os.ReadFile("testdata/claims2-pd-plugins.yaml")
 	require.NoError(t, err)
+	loadClaims2PD(t, cfg, "split")
+	// the decider renamed to sort BEFORE the group: only the pluginRef dependency builds the group first
+	renamed := strings.ReplaceAll(strings.ReplaceAll(string(cfg), "name: split", "name: asplit"), "prefill: split", "prefill: asplit")
+	require.NotEqual(t, string(cfg), renamed)
+	loadClaims2PD(t, []byte(renamed), "asplit")
+}
+
+func loadClaims2PD(t *testing.T, cfg []byte, deciderName string) {
+	t.Helper()
 	loader.RegisterFeatureGate(flowcontrol.FeatureGate, false)
 	NewRunner().registerInTreePlugins()
 	raw, _, err := loader.LoadRawConfig(cfg, logr.Discard())
@@ -67,7 +77,7 @@ func TestClaims2PDRunConfigLoads(t *testing.T) {
 
 	g, ok := handle.Plugin("group").(*groupsched.GroupScheduler)
 	require.True(t, ok)
-	d, ok := handle.Plugin("split").(*disagg.GroupSplitPDDecider)
+	d, ok := handle.Plugin(deciderName).(*disagg.GroupSplitPDDecider)
 	require.True(t, ok, "the decider was built (after the group it names)")
 	require.Equal(t, "group", d.GroupSchedulerName())
 	require.NoError(t, g.RegisterDependencies(noopRegistrar{}), "the P/D startup gate accepts the wiring")

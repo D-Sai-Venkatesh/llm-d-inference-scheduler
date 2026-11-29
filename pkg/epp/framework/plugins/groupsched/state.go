@@ -86,12 +86,11 @@ type thread struct {
 	// released EXACTLY once, at the first of: prefill complete, any termination, unseat.
 	coldEntry int64
 	coldDone  bool
-	// splitPending (disaggregation): this seat was an ENTRY whose local prefill exceeded
-	// localPrefillTokens, so the thread's NEXT released request is the one prefilled on a prefill pod;
-	// release moves the mark onto that request's record and clears it here. splitTokens is the local
-	// prefill the verdict was taken on.
-	splitPending bool
-	splitTokens  int64
+	// splitReq (disaggregation): the request id of the head this seat was taken for, when its verdict was
+	// SPLIT. Only THAT request is prefilled on a prefill pod: release moves the mark onto its record and
+	// clears it here; any other release leaves it (a vanished head's mark is never matched, and goes
+	// with the thread).
+	splitReq string
 	// windows are this thread's released-but-not-yet-at-a-pod records, so the END of a turn can
 	// expire its own dead windows without scanning the whole record map: a window stops counting
 	// when it outlives S, which is a fact about TIME, not about whether a pass has run since.
@@ -190,8 +189,10 @@ type waiter struct {
 	since time.Time // the OLDEST arrival: a fan-out re-arrival does not reset it
 	// returner is the fairness class: this thread's queued turn is NOT its first one.
 	returner bool
-	// chains is the head's exact prefill chain set.
+	// chains is the head's exact prefill chain set, and reqID the head request it came from (the P/D
+	// verdict is taken on these chains and binds to that request).
 	chains []Chain
+	reqID  string
 	// fairnessID rides with the head (see Head.FairnessID) so a SEAT event can name the queue key
 	// even before the thread has a record, and wireID rides with it for the join to the client's
 	// own request record (see Head.WireID).
@@ -342,6 +343,10 @@ type Scheduler struct {
 	// logger carries the two lines a run's artifacts have to be able to point at: an affinity
 	// violation and an engine disappearing under its threads. The zero Logger is safe.
 	logger logr.Logger
+	// prefillPods (disaggregation) is how many dedicated prefill endpoints (role prefill or
+	// encode-prefill) the plugin knows: a split with none would fail its request, so the verdict is
+	// "no-prefill" (local) while it is 0.
+	prefillPods int
 	// onEvent is the ONLY observer: the forensic seat/exit/rebind stream. The plugin logs it at
 	// V(DEBUG) and the tests collect it; nothing else watches the pass.
 	onEvent func(Event)

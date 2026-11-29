@@ -50,10 +50,12 @@ func (s *Scheduler) release(m *thread, reqID string, chains []Chain, now time.Ti
 		s.noteAnomaly(anomalyNoRequestID)
 		return
 	}
-	// THE P/D MARK (disaggregation) rides on the FIRST request released after the seat: that request
-	// is the entry's cold prefill, every later one is a turn of a seated thread.
-	split := m.splitPending
-	m.splitPending = false
+	// THE P/D MARK (disaggregation) rides on the head request the seat was taken for: that request is
+	// the entry's cold prefill; any other release is a turn of a seated thread and prefills locally.
+	split := m.splitReq != "" && m.splitReq == reqID
+	if split {
+		m.splitReq = ""
+	}
 	if old, tracked := s.reqs[reqID]; tracked {
 		// a RE-release of a request already tracked (a retry that re-entered the queue): replacing
 		// the record must correct the counts it was holding, or the thread is charged twice for one
@@ -226,6 +228,15 @@ func (s *Scheduler) SplitOfRequest(reqID string) (split, known bool) {
 		return false, false
 	}
 	return rec.split, true
+}
+
+// SetPrefillPods records how many dedicated prefill endpoints the plugin knows (disaggregation): while it
+// is 0 an entry that would split is kept local (verdict no-prefill), because a split with no prefill pod
+// fails its request.
+func (s *Scheduler) SetPrefillPods(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prefillPods = n
 }
 
 // threadOfRequest is the ONE resolution the scoped hooks go through: the thread a

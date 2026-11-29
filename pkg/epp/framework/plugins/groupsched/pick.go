@@ -130,6 +130,7 @@ func (s *Scheduler) syncQueue(heads []Head, now time.Time) {
 		w.fairnessID = h.FairnessID
 		w.wireID = h.WireID
 		w.chains = h.Chains
+		w.reqID = h.ReqID
 		// the oldest arrival is what the wait is measured from: a fan-out re-arrival does not reset
 		// it
 		if w.since.IsZero() || h.Arrival.Before(w.since) {

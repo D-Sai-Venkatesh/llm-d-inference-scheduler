@@ -23,10 +23,13 @@ package groupsched
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
@@ -54,6 +57,7 @@ func pdSched(t *testing.T, cfg Config) *Scheduler {
 	s, err := NewScheduler(cfg)
 	require.NoError(t, err)
 	require.NoError(t, s.SetNumBlocksFor("a", 64, 1000))
+	s.SetPrefillPods(1) // a dedicated prefill pod is known: splits are possible
 	return s
 }
 
@@ -131,7 +135,7 @@ func TestSplitMarksOnlyTheColdEntry(t *testing.T) {
 		}
 	}
 	require.Len(t, seats, 1, "one entry")
-	require.Contains(t, seats[0], "split=true local_tokens=3200")
+	require.Contains(t, seats[0], "split=true verdict=split local_tokens=3200 tier_only_tokens=0 req=t#0")
 }
 
 func TestSplitNeedsMoreThanOneChunk(t *testing.T) {
@@ -151,31 +155,37 @@ func TestSplitNeedsMoreThanOneChunk(t *testing.T) {
 
 // The CPU tier's resident prefix is discounted: the verdict reads what the engine would REALLY prefill.
 func TestSplitDiscountsTheTierResidentPrefix(t *testing.T) {
-	s := pdSched(t, pdConfig())
-	s.SetResidency(residentOn(map[string]string{"r": "a"})) // "r"'s keys are on a's tier
-	var details []string
-	s.onEvent = func(ev Event) {
-		if ev.Kind == "SEAT" {
-			details = append(details, ev.ID+" "+ev.Detail)
-		}
-	}
 	for _, c := range []struct {
 		id    string
 		ch    []Chain
 		split bool
-		local string
+		want  string
 	}{
-		{"whole", chain("r", 50), false, "local_tokens=0"},                            // all resident
-		{"mostly", chainWithPrefix("r", 45, "mostly", 5), false, "local_tokens=320"},  // 5 blocks beyond
-		{"partly", chainWithPrefix("r", 30, "partly", 20), true, "local_tokens=1280"}, // 20 blocks beyond
+		{"whole", chain("r", 50), false, "local_tokens=0 tier_only_tokens=3200"},
+		{"mostly", chainWithPrefix("r", 45, "mostly", 5), false, "local_tokens=320 tier_only_tokens=2880"},
+		// over the chunk, but a split would recompute 30 resident blocks to save 20: local
+		{"partly", chainWithPrefix("r", 30, "partly", 20), false, "verdict=local local_tokens=1280 tier_only_tokens=1920"},
+		// over the chunk, and it saves more than it wastes: split
+		{"barely", chainWithPrefix("r", 5, "barely", 20), true, "verdict=split local_tokens=1280 tier_only_tokens=320"},
+		// a tie splits: the saving is not smaller than the waste
+		{"tie", chainWithPrefix("r", 20, "tie", 20), true, "verdict=split local_tokens=1280 tier_only_tokens=1280"},
 	} {
-		h := Head{Thread: c.id, ReqID: c.id + "#0", Arrival: epoch.Add(-time.Second), Chains: c.ch, Returner: true}
-		releaseHead(t, s, h)
-		split, known := s.SplitOfRequest(h.ReqID)
-		require.True(t, known, c.id)
-		require.Equal(t, c.split, split, c.id)
-		finish(s, h)
-		require.Contains(t, details[len(details)-1], c.local, c.id)
+		t.Run(c.id, func(t *testing.T) {
+			s := pdSched(t, pdConfig())                             // fresh: no earlier seat holds r's blocks on the GPU
+			s.SetResidency(residentOn(map[string]string{"r": "a"})) // "r"'s keys are on a's tier
+			var detail string
+			s.onEvent = func(ev Event) {
+				if ev.Kind == "SEAT" {
+					detail = ev.Detail
+				}
+			}
+			h := Head{Thread: c.id, ReqID: c.id + "#0", Arrival: epoch.Add(-time.Second), Chains: c.ch, Returner: true}
+			releaseHead(t, s, h)
+			split, known := s.SplitOfRequest(h.ReqID)
+			require.True(t, known)
+			require.Equal(t, c.split, split)
+			require.Contains(t, detail, c.want)
+		})
 	}
 }
 
@@ -272,15 +282,13 @@ func TestRoleGateKnowsOnlyDecodeEndpoints(t *testing.T) {
 	require.Len(t, off.knownEndpoints(), len(eps), "off: every endpoint, as today")
 }
 
-func TestFilterStepsAsideOnThePrefillProfile(t *testing.T) {
-	gs := pdPlugin(t, true)
-	pre := []fwksched.Endpoint{
-		fwksched.NewEndpoint(roleEndpoint("p1", bylabel.RolePrefill).GetMetadata(), nil, nil),
-		fwksched.NewEndpoint(roleEndpoint("p2", bylabel.RolePrefill).GetMetadata(), nil, nil),
-	}
-	req := &fwksched.InferenceRequest{RequestID: "r1"}
-	require.Equal(t, pre, gs.Filter(context.Background(), req, pre), "the prefill candidates pass through untouched")
+// handlerStub is a disagg-profile-handler as the startup gate sees one: its prefill decider's name.
+type handlerStub struct {
+	stubPlugin
+	decider string
 }
+
+func (h *handlerStub) PrefillDeciderName() string { return h.decider }
 
 // deciderStub is a decider-typed plugin naming a group scheduler, as the startup gate sees one.
 type deciderStub struct {
@@ -291,7 +299,10 @@ type deciderStub struct {
 func (d *deciderStub) GroupSchedulerName() string { return d.group }
 
 func TestDisaggregationStartupGate(t *testing.T) {
-	handler := &stubPlugin{tn: fwkplugin.TypedName{Type: disagg.DisaggProfileHandlerType, Name: "pd"}}
+	handlerFor := func(decider string) *handlerStub {
+		return &handlerStub{stubPlugin: stubPlugin{tn: fwkplugin.TypedName{Type: disagg.DisaggProfileHandlerType, Name: "pd"}}, decider: decider}
+	}
+	handler := handlerFor("split")
 	decider := func(group string) *deciderStub {
 		return &deciderStub{stubPlugin: stubPlugin{tn: fwkplugin.TypedName{Type: disagg.GroupSplitPDDeciderPluginType, Name: "split"}}, group: group}
 	}
@@ -300,6 +311,12 @@ func TestDisaggregationStartupGate(t *testing.T) {
 		gs.handle.AddPlugin("pd", handler)
 		gs.handle.AddPlugin("split", decider("group"))
 		require.NoError(t, gs.validateDisaggregation())
+	})
+	t.Run("a handler whose prefill decider is another is refused", func(t *testing.T) {
+		gs := pdPlugin(t, true)
+		gs.handle.AddPlugin("pd", handlerFor("prefix"))
+		gs.handle.AddPlugin("split", decider("group"))
+		require.ErrorContains(t, gs.validateDisaggregation(), "prefill decider")
 	})
 	t.Run("no decider is refused", func(t *testing.T) {
 		gs := pdPlugin(t, true)
@@ -320,13 +337,15 @@ func TestDisaggregationStartupGate(t *testing.T) {
 	t.Run("off: nothing is required", func(t *testing.T) {
 		require.NoError(t, pdPlugin(t, false).validateDisaggregation())
 	})
-	t.Run("the real decider reads this plugin's verdict", func(t *testing.T) {
+	t.Run("the real decider behind the real handler pass", func(t *testing.T) {
 		gs := pdPlugin(t, true)
 		gs.handle.AddPlugin("group", gs)
 		built, err := disagg.GroupSplitPDDeciderPluginFactory("split", json.NewDecoder(strings.NewReader(`{"groupScheduler":"group"}`)), gs.handle)
 		require.NoError(t, err)
 		gs.handle.AddPlugin("split", built)
-		gs.handle.AddPlugin("pd", handler)
+		h, err := disagg.HandlerFactory("pd", json.NewDecoder(strings.NewReader(`{"deciders":{"prefill":"split"}}`)), gs.handle)
+		require.NoError(t, err)
+		gs.handle.AddPlugin("pd", h)
 		require.NoError(t, gs.validateDisaggregation())
 	})
 }
@@ -335,4 +354,201 @@ func TestDisaggregationStartupGate(t *testing.T) {
 func TestDisaggMetricsOnlyWhenOn(t *testing.T) {
 	require.False(t, pdPlugin(t, false).metrics.disagg)
 	require.True(t, pdPlugin(t, true).metrics.disagg)
+}
+
+// With a tier, the GPU-seated prefix counts too: a newcomer behind a seated prefix the tier does not
+// (yet) hold stays local.
+func TestSplitDiscountsTheSeatedPrefixWithATier(t *testing.T) {
+	s := pdSched(t, pdConfig())
+	s.SetResidency(func(_ []Hash, engines []string) []int { return make([]int, len(engines)) }) // the tier holds nothing
+	p := headN("p", 0, time.Second, chain("p", 50))
+	releaseHead(t, s, p)
+	s.AtPod(p.ReqID, "", epoch)
+	q := Head{Thread: "q", ReqID: "q#0", Arrival: epoch.Add(-time.Second), Chains: chainWithPrefix("p", 48, "q", 2)}
+	releaseHead(t, s, q)
+	split, known := s.SplitOfRequest(q.ReqID)
+	require.True(t, known)
+	require.False(t, split, "2 new blocks behind a seated 48-block prefix: the tier's empty read does not make it cold")
+}
+
+// No dedicated prefill pod known: an entry that would split stays local (a split would fail its request).
+func TestSplitNeedsAPrefillPod(t *testing.T) {
+	s := pdSched(t, pdConfig())
+	s.SetPrefillPods(0)
+	var seats []string
+	s.onEvent = func(ev Event) {
+		if ev.Kind == "SEAT" {
+			seats = append(seats, ev.Detail)
+		}
+	}
+	h := headN("t", 0, time.Second, chain("t", 50))
+	releaseHead(t, s, h)
+	split, _ := s.SplitOfRequest(h.ReqID)
+	require.False(t, split)
+	require.Contains(t, seats[0], "split=false verdict=no-prefill")
+	finish(s, h)
+
+	s.SetPrefillPods(2)
+	u := headN("u", 0, time.Second, chain("u", 50))
+	releaseHead(t, s, u)
+	split, _ = s.SplitOfRequest(u.ReqID)
+	require.True(t, split)
+}
+
+// The mark binds to the head REQUEST the verdict was taken for: another release leaves it, that one takes it.
+func TestSplitMarkBindsToTheHeadRequest(t *testing.T) {
+	s := pdSched(t, pdConfig())
+	h := headN("t", 0, time.Second, chain("t", 50))
+	releaseHead(t, s, h)
+	s.AtPod(h.ReqID, "", epoch)
+	s.mu.Lock()
+	m := s.groupOf("t").threads["t"]
+	require.Empty(t, m.splitReq, "the marked head was released: the mark moved")
+	m.splitReq = "t#9" // a later seat's head that has not been released yet
+	s.release(m, "t#8", h.Chains, epoch, dispatchObservables{})
+	require.Equal(t, "t#9", m.splitReq, "another request does not take the mark")
+	s.release(m, "t#9", h.Chains, epoch, dispatchObservables{})
+	require.Empty(t, m.splitReq)
+	s.mu.Unlock()
+	for id, want := range map[string]bool{"t#8": false, "t#9": true} {
+		split, known := s.SplitOfRequest(id)
+		require.True(t, known, id)
+		require.Equal(t, want, split, id)
+	}
+}
+
+var pdSuffix = regexp.MustCompile(` split=\S+ verdict=\S+ local_tokens=\d+ tier_only_tokens=\d+ req=\S+`)
+
+// The replay: the P/D marks change no group decision. Every seat, exit and rebind of a split-on run is the
+// split-off run's, event for event, once the SEAT lines' P/D suffix is removed; and the workload splits.
+func TestDisaggregationReplayChangesNoDecision(t *testing.T) {
+	for seed := int64(31); seed <= 34; seed++ {
+		run := func(on bool) string {
+			cfg := armCConfig(1000, 4, "compute")
+			if on {
+				cfg.Disaggregation, cfg.LocalPrefillTokens = DisaggColdEntries, localChunk
+			}
+			s, err := NewScheduler(cfg)
+			require.NoError(t, err)
+			s.SetPrefillPods(1)
+			var out strings.Builder
+			driveReplay(t, s, seed, 400, &out, replayOpts{noMoves: true}, nil)
+			return out.String()
+		}
+		off, on := run(false), run(true)
+		require.NotContains(t, off, "verdict=")
+		require.Contains(t, on, "verdict=split", "seed %d: some entries split", seed)
+		require.Contains(t, on, "verdict=local", "seed %d: some entries stay local", seed)
+		require.Equal(t, off, pdSuffix.ReplaceAllString(on, ""), "seed %d: the marks change no decision", seed)
+	}
+}
+
+// The metrics: the verdict labels and token sums, and no P/D series at all when off.
+func TestDisaggMetricsCountTheVerdicts(t *testing.T) {
+	gs := pdPlugin(t, true)
+	reg := prometheus.NewRegistry()
+	require.NoError(t, gs.metrics.register(reg))
+	require.NoError(t, gs.sched.SetNumBlocksFor("a", 64, 1000))
+	gs.sched.SetPrefillPods(1)
+	gs.sched.SetResidency(residentOn(map[string]string{"r": "a"}))           // "r"'s keys are on a's tier
+	releaseHead(t, gs.sched, headN("big", 0, time.Second, chain("big", 50))) // 3,200 <= 8,192: local
+	// 200 blocks, the first 20 on the tier: local 11,520 > 8,192 and > the 1,280 a split recomputes
+	huge := Head{Thread: "huge", ReqID: "huge#0", Arrival: epoch.Add(-time.Second), Chains: chainWithPrefix("r", 20, "huge", 180), Returner: true}
+	releaseHead(t, gs.sched, huge)
+	require.Equal(t, 1.0, testutil.ToFloat64(gs.metrics.disaggEntries.WithLabelValues("a", "new", verdictLocal)))
+	require.Equal(t, 1.0, testutil.ToFloat64(gs.metrics.disaggEntries.WithLabelValues("a", "reentry", verdictSplit)))
+	require.Equal(t, 0.0, testutil.ToFloat64(gs.metrics.disaggEntries.WithLabelValues("a", "new", verdictSplit)))
+	require.Equal(t, 0.0, testutil.ToFloat64(gs.metrics.disaggEntries.WithLabelValues("a", "new", verdictNoPrefill)))
+	require.Equal(t, 11520.0, testutil.ToFloat64(gs.metrics.disaggSplitTokens.WithLabelValues("a")), "the local prefill moved")
+	require.Equal(t, 12800.0, testutil.ToFloat64(gs.metrics.disaggSplitPrompt.WithLabelValues("a")), "the split entry's whole prompt")
+
+	offGS := pdPlugin(t, false)
+	offReg := prometheus.NewRegistry()
+	require.NoError(t, offGS.metrics.register(offReg))
+	require.NoError(t, offGS.sched.SetNumBlocksFor("a", 64, 1000))
+	releaseHead(t, offGS.sched, headN("huge", 0, time.Second, chain("huge", 200)))
+	families, err := offReg.Gather()
+	require.NoError(t, err)
+	require.NotEmpty(t, families)
+	for _, f := range families {
+		require.NotContains(t, f.GetName(), "disagg", "off: no P/D series is registered")
+	}
+}
+
+// The decode profile still PINS the seat with disaggregation on (the invariant the whole policy rests on),
+// and the prefill candidates are never pinned, whatever the profile order.
+func TestFilterWithDisaggregationOn(t *testing.T) {
+	gs := pdPlugin(t, true)
+	require.NoError(t, gs.sched.SetNumBlocksFor("ns/d1", 64, 1000))
+	require.NoError(t, gs.sched.SetNumBlocksFor("ns/d2", 64, 1000))
+	releaseHead(t, gs.sched, Head{Thread: "t", ReqID: "r1", Arrival: epoch.Add(-time.Second), Chains: chain("t", 20)})
+	seat, ok := gs.sched.SeatEngineOfRequest("r1")
+	require.True(t, ok)
+	ep := func(name, role string) fwksched.Endpoint {
+		return fwksched.NewEndpoint(roleEndpoint(name, role).GetMetadata(), nil, nil)
+	}
+	keys := func(eps []fwksched.Endpoint) []string {
+		var out []string
+		for _, e := range eps {
+			out = append(out, endpointKey(e.GetMetadata()))
+		}
+		return out
+	}
+	ctx := context.Background()
+	req := &fwksched.InferenceRequest{RequestID: "r1"}
+	d1, d2 := ep("d1", bylabel.RoleDecode), ep("d2", bylabel.RoleDecode)
+	p1, p2 := ep("p1", bylabel.RolePrefill), ep("p2", bylabel.RolePrefill)
+	mixed := ep("m1", bylabel.RolePrefillDecode)
+
+	require.Equal(t, []string{seat}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{d1, d2})), "the decode profile pins the seat")
+	require.Equal(t, []string{"ns/p1", "ns/p2"}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{p1, p2})),
+		"the prefill profile, group last: the prefill pods pass")
+	require.Equal(t, []string{seat, "ns/p1", "ns/p2"}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{d1, d2, p1, p2})),
+		"the prefill profile, group first: the seat and the prefill pods pass (the prefill-filter then drops the seat)")
+	require.Equal(t, []string{"ns/p1"}, keys(gs.Filter(ctx, req, []fwksched.Endpoint{mixed, p1})),
+		"a mixed pod that is not the seat is an engine, not a prefill candidate")
+	unseated := &fwksched.InferenceRequest{RequestID: "nobody"}
+	require.Len(t, gs.Filter(ctx, unseated, []fwksched.Endpoint{d1, d2}), 2, "an unseated request passes through")
+}
+
+func TestRelabelToPrefillStopsBeingAnEngine(t *testing.T) {
+	gs := pdPlugin(t, true)
+	add(t, gs, roleEndpoint("flip", bylabel.RoleDecode), roleEndpoint("pre", bylabel.RolePrefill),
+		roleEndpoint("encpre", bylabel.RoleEncodePrefill), roleEndpoint("mix", bylabel.RolePrefillDecode))
+	require.Equal(t, []string{"ns/flip", "ns/mix"}, gs.knownEndpoints())
+	require.Equal(t, 2, gs.sched.prefillPods, "the dedicated prefill pods: prefill and encode-prefill")
+	add(t, gs, roleEndpoint("flip", bylabel.RolePrefill))
+	require.Equal(t, []string{"ns/mix"}, gs.knownEndpoints(), "a decode pod relabelled prefill is no longer an engine")
+	require.Equal(t, 3, gs.sched.prefillPods)
+	require.NoError(t, gs.Extract(context.Background(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: roleEndpoint("pre", bylabel.RolePrefill)}))
+	require.Equal(t, 2, gs.sched.prefillPods)
+}
+
+// A prefill endpoint's block size is checked once against this policy's: the KV it computes lands in the
+// decode engines' blocks.
+func TestPrefillBlockSizeIsChecked(t *testing.T) {
+	gs := pdPlugin(t, true)
+	good, bad := roleEndpoint("good", bylabel.RolePrefill), roleEndpoint("bad", bylabel.RolePrefill)
+	add(t, gs, good, bad)
+	withBlocks := func(e *fwkdl.ModelServer, size int) fwkdl.Endpoint {
+		m := fwkdl.NewMetrics()
+		m.CacheBlockSize, m.CacheNumBlocks = size, 1000
+		return fwkdl.NewEndpoint(e.GetMetadata(), m)
+	}
+	for i := 0; i < 3; i++ { // the detector calls this ~once a millisecond: each endpoint is checked once
+		gs.learnFromCandidates([]fwkdl.Endpoint{withBlocks(good, gs.cfg.BlockSizeTokens), withBlocks(bad, 32)})
+	}
+	require.Equal(t, 1, gs.prefillMismatch, "the 32-token prefill endpoint, once")
+	require.Empty(t, gs.knownEndpoints(), "and neither becomes an engine")
+}
+
+// The role gate holds on every path: even a primary endpoint that is a prefill pod (never the decode
+// profile's pick) does not become an engine at PreRequest.
+func TestPreRequestNeverLearnsAPrefillPod(t *testing.T) {
+	gs := pdPlugin(t, true)
+	pre := fwksched.NewEndpoint(roleEndpoint("pre", bylabel.RolePrefill).GetMetadata(), nil, nil)
+	result := &fwksched.SchedulingResult{PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{"decode": {TargetEndpoints: []fwksched.Endpoint{pre}}}}
+	require.NoError(t, gs.PreRequest(context.Background(), &fwksched.InferenceRequest{RequestID: "r"}, result))
+	require.Empty(t, gs.knownEndpoints())
 }

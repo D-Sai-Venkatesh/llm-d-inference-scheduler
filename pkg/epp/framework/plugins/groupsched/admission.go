@@ -517,7 +517,7 @@ func (s *Scheduler) seat(g *engineGroup, w *waiter, coldTokens int64, now time.T
 	}
 	// THE P/D VERDICT IS TAKEN HERE TOO, for the same reason: before the seat reserves anything, the
 	// engine's resident prefixes are what the placement just read.
-	split, localTokens := s.splitVerdict(g, w, coldTokens)
+	pd := s.splitVerdict(g, w, coldTokens)
 	trySeat := g.index.TrySeat
 	if s.cfg.FairRotation {
 		trySeat = g.index.TrySeatStay // the same side freeBudget measures
@@ -547,8 +547,9 @@ func (s *Scheduler) seat(g *engineGroup, w *waiter, coldTokens int64, now time.T
 		headChains:   w.chains,
 		headReturner: w.returner,
 		seatObs:      &seatObs,
-		splitPending: split,
-		splitTokens:  localTokens,
+	}
+	if pd.verdict == verdictSplit {
+		m.splitReq = w.reqID
 	}
 	// EVERY entry carries a cold charge (in tokens), CAPPED at the engine's own stagger cap: the
 	// valve's job is to serialise cold prefills inside the budget's headroom, not to account the
@@ -570,37 +571,61 @@ func (s *Scheduler) seat(g *engineGroup, w *waiter, coldTokens int64, now time.T
 	detail := fmt.Sprintf("kind=%s wait=%.3f fairness_id=%s wire_id=%s since=%s",
 		eventKind, now.Sub(w.since).Seconds(), fairnessOrNone(w.fairnessID), fairnessOrNone(w.wireID),
 		w.since.UTC().Format(time.RFC3339Nano))
-	if s.disaggregated() {
+	if s.cfg.disaggregated() {
 		// with disaggregation off the event text is today's, byte for byte
-		detail += fmt.Sprintf(" split=%t local_tokens=%d", split, localTokens)
-		s.metrics.ObserveDisaggEntry(engineLabel(g.id), waitKind, split, localTokens)
+		detail += fmt.Sprintf(" split=%t verdict=%s local_tokens=%d tier_only_tokens=%d req=%s",
+			pd.verdict == verdictSplit, pd.verdict, pd.local, pd.tierOnly, fairnessOrNone(w.reqID))
+		s.metrics.ObserveDisaggEntry(engineLabel(g.id), waitKind, pd.verdict, pd.local, pd.prompt)
 	}
 	s.recordEvent("SEAT", w.id, detail, now)
 	g.threads[w.id] = m
 	return true
 }
 
-// disaggregated reports whether P/D under the group is on (Disaggregation "cold-entries").
-func (s *Scheduler) disaggregated() bool {
-	return s.cfg.Disaggregation == DisaggColdEntries
+// The P/D verdicts of a seat entry (disaggregation): split (prefilled on a prefill pod), local, or
+// no-prefill (it would split, but no dedicated prefill pod is known: a split would fail its request).
+const (
+	verdictSplit     = "split"
+	verdictLocal     = "local"
+	verdictNoPrefill = "no-prefill"
+)
+
+// pdVerdict is one entry's P/D decision and the numbers it was taken on.
+type pdVerdict struct {
+	verdict  string
+	local    int64 // what this engine would REALLY prefill: the prompt beyond its larger resident prefix
+	tierOnly int64 // the CPU-tier prefix beyond the GPU-seated one: what a split recomputes instead of loading
+	prompt   int64
 }
 
-// splitVerdict is the P/D decision for one seat ENTRY, taken where the seat is: the tokens this engine
-// would REALLY prefill for the head — its prompt beyond the LARGER of the engine's two resident
-// prefixes: the seated blocks (coldTokens, the placement's own cost) and the CPU tier's leading run
-// (the residency read; absent → the seated blocks alone) — against the engine's prefill chunk. Over the
-// chunk → split: the prefill moves to a prefill pod. The decode engine pulls the prompt beyond its GPU
-// hit, so a split head's CPU-resident part is recomputed there, not loaded: the chunk bound keeps every
-// head whose tier holds most of it local. Off → (false, 0), and no read is made.
-func (s *Scheduler) splitVerdict(g *engineGroup, w *waiter, coldTokens int64) (bool, int64) {
-	if !s.disaggregated() {
-		return false, 0
+// splitVerdict is the P/D decision for one seat ENTRY, taken where the seat is, before the seat reserves
+// anything. local = the prompt beyond the LARGER of the engine's two resident prefixes (the seated
+// blocks: the placement's own coldTokens; the CPU tier's leading run: the residency read). A split
+// moves local off the decode engine, but the engine then PULLS the prompt beyond its GPU hit (one
+// connector loads per request, NIXL first), so the CPU-tier prefix beyond the GPU-seated one (tierOnly)
+// is recomputed on the prefill pod and moved, not loaded. Split iff local exceeds one prefill chunk AND
+// is at least that waste: the tokens it saves the decode engine are no fewer than the tokens it throws
+// away. Off -> local, and no read is made.
+func (s *Scheduler) splitVerdict(g *engineGroup, w *waiter, coldTokens int64) pdVerdict {
+	if !s.cfg.disaggregated() {
+		return pdVerdict{verdict: verdictLocal}
 	}
-	local := max(coldTokens, 0)
+	prompt := PromptTokens(w.chains)
+	cold := min(max(coldTokens, 0), prompt)
+	v := pdVerdict{verdict: verdictLocal, local: cold, prompt: prompt}
 	if resident := s.residentTokens(w.chains, []*engineGroup{g}); resident != nil {
-		local = min(local, physCold(PromptTokens(w.chains), resident, 0))
+		tierCold := physCold(prompt, resident, 0)
+		v.local = min(cold, tierCold)
+		// resident prefixes: GPU-seated = prompt - cold, tier = prompt - tierCold
+		v.tierOnly = max(cold-tierCold, 0)
 	}
-	return local > s.cfg.LocalPrefillTokens, local
+	if v.local > s.cfg.LocalPrefillTokens && v.local >= v.tierOnly {
+		v.verdict = verdictSplit
+		if s.prefillPods <= 0 {
+			v.verdict = verdictNoPrefill
+		}
+	}
+	return v
 }
 
 // ---- PLACEMENT ---------------------------------------------------------------

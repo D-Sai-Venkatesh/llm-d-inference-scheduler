@@ -53,6 +53,10 @@ func (r *GroupScheduler) learnFromCandidates(cands []fwkdl.Endpoint) {
 		if key == "" {
 			continue
 		}
+		if r.cfg.disaggregated() && !servesDecode(e.GetMetadata()) {
+			r.checkPrefillBlockSize(key, e.GetMetrics())
+			continue // never an engine: nothing to learn
+		}
 		r.capMu.Lock()
 		// KNOWN-SET GATE, PART ONE. The candidate slice is a SNAPSHOT: it can be older than a
 		// delete that has already been processed, so a key in `cands` is not proof that the
@@ -186,12 +190,25 @@ func (r *GroupScheduler) Extract(_ context.Context, event fwkdl.EndpointEvent) e
 	}
 	switch event.Type {
 	case fwkdl.EventDelete:
+		r.notePrefill(event.Endpoint.GetMetadata(), false)
 		r.forgetEndpoint(event.Endpoint.GetMetadata())
 		return nil
 	case fwkdl.EventAddOrUpdate:
+		md := event.Endpoint.GetMetadata()
+		if r.cfg.disaggregated() {
+			r.notePrefill(md, servesPrefillOnly(md))
+			if md != nil && !servesDecode(md) {
+				// a RELABEL from decode to prefill arrives as an update: the endpoint stops being an engine
+				// (its group is torn down, its threads exit) instead of keeping seats it will never serve
+				if r.isKnown(md) {
+					r.forgetEndpoint(md)
+				}
+				return nil
+			}
+		}
 		// No capacity learning here: the creation event carries no metrics yet (it fires before the
 		// first scrape); capacity is learned from the live candidates.
-		r.rememberEndpoint(event.Endpoint.GetMetadata())
+		r.rememberEndpoint(md)
 		return nil
 	}
 	return nil
@@ -229,7 +246,7 @@ func (r *GroupScheduler) rememberEndpoint(md *fwkdl.EndpointMetadata) {
 	}
 	// THE ONE ROLE GATE (disaggregation): an endpoint that is never KNOWN is never learned, so it never
 	// becomes an engine — no seat budget, no seated thread. Prefill pods are the decider's, not ours.
-	if r.cfg.Disaggregation != "" && !servesDecode(md) {
+	if r.cfg.disaggregated() && !servesDecode(md) {
 		return
 	}
 	key := endpointKey(md)
@@ -275,6 +292,66 @@ func (r *GroupScheduler) knownEndpoints() []string {
 	r.capMu.Unlock()
 	sort.Strings(keys)
 	return keys
+}
+
+// isKnown reports whether the endpoint is in the KNOWN set.
+func (r *GroupScheduler) isKnown(md *fwkdl.EndpointMetadata) bool {
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	_, ok := r.endpoints[endpointKey(md)]
+	return ok
+}
+
+// notePrefill keeps the set of dedicated prefill endpoints (disaggregation) and hands its size to the
+// scheduler: a split needs one. Off, it does nothing.
+func (r *GroupScheduler) notePrefill(md *fwkdl.EndpointMetadata, prefill bool) {
+	if !r.cfg.disaggregated() || md == nil {
+		return
+	}
+	key := endpointKey(md)
+	r.capMu.Lock()
+	if prefill {
+		r.prefillEps[key] = struct{}{}
+	} else {
+		delete(r.prefillEps, key)
+		delete(r.prefillChecked, key)
+	}
+	n := len(r.prefillEps)
+	r.capMu.Unlock()
+	r.sched.SetPrefillPods(n) // capMu is not held: the scheduler takes its own lock
+}
+
+// servesPrefillOnly is a DEDICATED prefill endpoint: the prefill-filter takes it and the decode-filter
+// does not (role prefill or encode-prefill). Only these make a split safe: a mixed pod is an engine.
+func servesPrefillOnly(md *fwkdl.EndpointMetadata) bool {
+	if md == nil {
+		return false
+	}
+	role := md.Labels[bylabel.RoleLabel]
+	return role == bylabel.RolePrefill || role == bylabel.RoleEncodePrefill
+}
+
+// checkPrefillBlockSize (disaggregation) checks ONCE per prefill endpoint that its measured block size is
+// this policy's: the KV it computes is pulled into the decode engines' blocks. A mismatch is logged
+// loudly; the endpoint is not ours to refuse (the prefill profile picks it).
+func (r *GroupScheduler) checkPrefillBlockSize(key string, m *fwkdl.Metrics) {
+	r.capMu.Lock()
+	_, isPrefill := r.prefillEps[key]
+	_, done := r.prefillChecked[key]
+	r.capMu.Unlock()
+	if !isPrefill || done || m == nil || m.CacheBlockSize <= 0 {
+		return
+	}
+	r.capMu.Lock()
+	r.prefillChecked[key] = struct{}{}
+	r.capMu.Unlock()
+	if m.CacheBlockSize != r.cfg.BlockSizeTokens {
+		r.capMu.Lock()
+		r.prefillMismatch++
+		r.capMu.Unlock()
+		r.logger.V(logutil.DEFAULT).Info("group-scheduler: PREFILL BLOCK SIZE MISMATCH — a prefill endpoint's KV block size differs from this policy's; its transfers to the decode engines will not line up",
+			"endpoint", key, "prefillBlockSize", m.CacheBlockSize, "blockSizeTokens", r.cfg.BlockSizeTokens)
+	}
 }
 
 // servesDecode is the decode-filter's own set (bylabel.NewDecodeRole): no role label, or decode,

@@ -6,6 +6,10 @@
 # detector slot): it pins the seat in the decode profile and steps aside in the prefill profile. Design:
 # explore/group-pd/GROUP-PD-FIT-2026-11-28.md (9).
 # localPrefillTokens = the decode engines' --max-num-batched-tokens (8192, engine env VLLM_MAX_NUM_BATCHED_TOKENS).
+# AUTO-CREATED by the runner (not listed here): inflight-load-producer (the token-load scorer's input, prefill profile only)
+# and approx-prefix-cache-producer (the disagg-profile-handler declares prefix data required for the stock deciders;
+# nothing in this wiring reads it: no prefix scorer, and the group decider reads the group's own verdict). Both are
+# inert for decisions; the second re-hashes each prompt at dispatch (CPU only).
 #
 # Derived from claims2:
 # epp-cm/t2l-q8-lru-strict-claims-2eng-plugins.yaml (2-ENGINE ARM = arm C + claimOrder compute) — the GSCH-CORE chain on the LRU-ROOM build (gsch-2level-lru).

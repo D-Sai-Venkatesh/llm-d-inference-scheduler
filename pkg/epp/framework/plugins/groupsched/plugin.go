@@ -126,6 +126,11 @@ type GroupScheduler struct {
 	// never learn capacity again — no group, no seats, FCFS for that engine for the rest of the run.
 	learned  map[string]struct{}
 	rejected map[string]struct{}
+	// prefillEps / prefillChecked (disaggregation): the dedicated prefill endpoints the plugin knows (their
+	// count gates a split) and those whose block size has been checked. Under capMu.
+	prefillEps      map[string]struct{}
+	prefillChecked  map[string]struct{}
+	prefillMismatch int // prefill endpoints whose block size disagreed (logged once each)
 	// learnHook is a TEST-ONLY seam: nil in production, called per learn attempt at both points a
 	// delete can interleave with it — after the candidate snapshot's known-set read (`learnStart`)
 	// and after the learn, immediately before the mark (`learnLearned`). A delete that lands after
@@ -170,7 +175,10 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		endpoints: map[string]struct{}{},
 		learned:   map[string]struct{}{},
 		rejected:  map[string]struct{}{},
-		epoch:     map[string]uint64{},
+		// disaggregation: the dedicated prefill endpoints, and those whose block size was checked
+		prefillEps:     map[string]struct{}{},
+		prefillChecked: map[string]struct{}{},
+		epoch:          map[string]uint64{},
 		// the handle is held for the RegisterDependencies-time gate: plugin construction order is
 		// NOT the config order (the runner may build the fairness policy first), so the sibling
 		// checks cannot run at Factory time — RegisterDependencies runs after ALL plugins are
@@ -341,24 +349,31 @@ func (r *GroupScheduler) validateResidencyProducer() error {
 // by a group-split-pd-decider that names THIS plugin, behind a disagg-profile-handler. Without both the
 // marks would be computed and never acted on — every entry would silently prefill locally.
 func (r *GroupScheduler) validateDisaggregation() error {
-	if r.cfg.Disaggregation == "" || r.handle == nil {
+	if !r.cfg.disaggregated() || r.handle == nil {
 		return nil // off, or unit/test mode
 	}
-	var handler, decider bool
+	ours := map[string]bool{} // the group-split-pd-deciders that read THIS plugin, by name
+	var handlerDeciders []string
 	for _, p := range r.handle.GetAllPluginsWithNames() {
 		switch p.TypedName().Type {
 		case disagg.DisaggProfileHandlerType:
-			handler = true
+			if h, ok := p.(interface{ PrefillDeciderName() string }); ok {
+				handlerDeciders = append(handlerDeciders, h.PrefillDeciderName())
+			}
 		case disagg.GroupSplitPDDeciderPluginType:
 			if d, ok := p.(interface{ GroupSchedulerName() string }); ok && d.GroupSchedulerName() == r.typedName.Name {
-				decider = true
+				ours[p.TypedName().Name] = true
 			}
 		}
 	}
-	if !handler || !decider {
-		return fmt.Errorf("the '%s' plugin %q has disaggregation %q, but the config lacks a '%s' (found %t) or a '%s' whose groupScheduler is %q (found %t)",
-			PluginType, r.typedName.Name, r.cfg.Disaggregation, disagg.DisaggProfileHandlerType, handler,
-			disagg.GroupSplitPDDeciderPluginType, r.typedName.Name, decider)
+	wired := false
+	for _, name := range handlerDeciders {
+		wired = wired || ours[name]
+	}
+	if !wired {
+		return fmt.Errorf("the '%s' plugin %q has disaggregation %q, but no '%s' has a '%s' naming groupScheduler %q as its prefill decider (handlers' prefill deciders: %v)",
+			PluginType, r.typedName.Name, r.cfg.Disaggregation, disagg.DisaggProfileHandlerType,
+			disagg.GroupSplitPDDeciderPluginType, r.typedName.Name, handlerDeciders)
 	}
 	r.logger.V(logutil.DEFAULT).Info("group-scheduler: DISAGGREGATION ON — only decode-role endpoints are engines; a seat entry whose local prefill exceeds localPrefillTokens is prefilled on a prefill pod",
 		"mode", r.cfg.Disaggregation, "localPrefillTokens", r.cfg.LocalPrefillTokens)

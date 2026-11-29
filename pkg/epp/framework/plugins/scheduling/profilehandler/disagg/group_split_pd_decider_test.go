@@ -116,3 +116,13 @@ func TestGroupSplitDeciderDrivesTheHandler(t *testing.T) {
 	require.Empty(t, run("turn"), "an unmarked turn completes without a prefill pod")
 	require.Empty(t, run("untracked"), "an untracked request stays local")
 }
+
+// The handler names its prefill decider (the group scheduler's startup gate checks it is the group's).
+func TestHandlerNamesItsPrefillDecider(t *testing.T) {
+	h := testutils.NewTestHandle(t.Context())
+	h.AddPlugin("group", &verdictStub{})
+	built, err := GroupSplitPDDeciderPluginFactory("split", decoder(`{"groupScheduler":"group"}`), h)
+	require.NoError(t, err)
+	require.Equal(t, "split", NewDisaggProfileHandler("decode", "prefill", "encode", built.(deciderPlugin), nil).PrefillDeciderName())
+	require.Empty(t, NewDisaggProfileHandler("decode", "prefill", "encode", nil, nil).PrefillDeciderName())
+}

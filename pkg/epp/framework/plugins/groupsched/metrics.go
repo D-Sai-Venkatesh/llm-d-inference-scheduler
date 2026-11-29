@@ -98,6 +98,7 @@ type groupMetrics struct {
 	disagg            bool
 	disaggEntries     *prometheus.CounterVec
 	disaggSplitTokens *prometheus.CounterVec
+	disaggSplitPrompt *prometheus.CounterVec
 }
 
 // subsystem namespaces every series (llm_d_epp_group_*).
@@ -109,7 +110,7 @@ var engineLabels = []string{"engine"}
 // newPluginMetrics is the metric surface, built on the plugin: the gauges are rendered from a
 // Snapshot at scrape time and capacity_missing from the plugin's known endpoints.
 func newPluginMetrics(r *GroupScheduler) *groupMetrics {
-	return &groupMetrics{sched: r.sched, gauges: newStateGauges(r), disagg: r.cfg.Disaggregation != ""}
+	return &groupMetrics{sched: r.sched, gauges: newStateGauges(r), disagg: r.cfg.disaggregated()}
 }
 
 // register creates every series and installs the global zero series (the pre-capacity dispatch label
@@ -238,12 +239,15 @@ func (g *groupMetrics) register(reg prometheus.Registerer) error {
 	}
 	if g.disagg {
 		g.disaggEntries = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: subsystem, Name: "disagg_entries_total",
-			Help: "seat entries by kind (new = a first turn, reentry = a returning thread) and P/D verdict (split = prefilled on a prefill pod, local = on its seat engine)"},
+			Help: "seat entries by kind (new = a first turn, reentry = a returning thread) and P/D verdict (split = prefilled on a prefill pod, local = on its seat engine, no-prefill = it would split but no dedicated prefill pod is known)"},
 			[]string{"engine", "kind", "verdict"})
 		g.disaggSplitTokens = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: subsystem, Name: "disagg_split_local_tokens_total",
 			Help: "the local prefill (prompt beyond the engine's larger resident prefix, at the seat) of every SPLIT entry: the prefill moved off this decode engine"},
 			engineLabels)
-		collectors = append(collectors, g.disaggEntries, g.disaggSplitTokens)
+		g.disaggSplitPrompt = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: subsystem, Name: "disagg_split_prompt_tokens_total",
+			Help: "the prompt tokens of every SPLIT entry: at most what the prefill pods compute for it and the decode engine pulls (its GPU hit aside)"},
+			engineLabels)
+		collectors = append(collectors, g.disaggEntries, g.disaggSplitTokens, g.disaggSplitPrompt)
 	}
 	for _, c := range collectors {
 		if err := reg.Register(c); err != nil {
@@ -287,11 +291,12 @@ func (g *groupMetrics) preInstantiateEngine(engine string) {
 	// the P/D zero series (disaggregation): an engine that never split must read as a 0
 	if g.disaggEntries != nil {
 		for _, kind := range []string{"new", "reentry"} {
-			for _, verdict := range []string{"split", "local"} {
+			for _, verdict := range []string{verdictSplit, verdictLocal, verdictNoPrefill} {
 				g.disaggEntries.WithLabelValues(label, kind, verdict).Add(0)
 			}
 		}
 		g.disaggSplitTokens.WithLabelValues(label).Add(0)
+		g.disaggSplitPrompt.WithLabelValues(label).Add(0)
 	}
 	// the room gate's zero series: a gate that never fired must read as a 0, not as nothing
 	if g.roomHeld != nil {
@@ -414,15 +419,15 @@ func (g *groupMetrics) ObserveSeatedPastClaim(engine string) {
 	g.seatedPastClaim.WithLabelValues(engine).Inc()
 }
 
-// ObserveDisaggEntry counts one seat entry's P/D verdict (disaggregation), and a split one's local prefill.
-func (g *groupMetrics) ObserveDisaggEntry(engine, kind string, split bool, localTokens int64) {
+// ObserveDisaggEntry counts one seat entry's P/D verdict (disaggregation), and a split one's local prefill
+// and prompt.
+func (g *groupMetrics) ObserveDisaggEntry(engine, kind, verdict string, localTokens, promptTokens int64) {
 	if g == nil || g.disaggEntries == nil {
 		return
 	}
-	verdict := "local"
-	if split {
-		verdict = "split"
+	if verdict == verdictSplit {
 		g.disaggSplitTokens.WithLabelValues(engine).Add(float64(localTokens))
+		g.disaggSplitPrompt.WithLabelValues(engine).Add(float64(promptTokens))
 	}
 	g.disaggEntries.WithLabelValues(engine, kind, verdict).Inc()
 }

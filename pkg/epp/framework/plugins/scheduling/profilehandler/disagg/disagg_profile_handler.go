@@ -257,6 +257,15 @@ func (h *Handler) WithName(name string) *Handler {
 }
 
 // WithStageOrder sets the stage execution order for the handler.
+// PrefillDeciderName is the name of the decider that decides the prefill stage ("" when none is
+// configured): a policy that marks requests for that decider checks at startup that it is the one wired.
+func (h *Handler) PrefillDeciderName() string {
+	if h.pdDecider == nil {
+		return ""
+	}
+	return h.pdDecider.TypedName().Name
+}
+
 func (h *Handler) WithStageOrder(stageOrder StageOrder) *Handler {
 	h.stageOrder = stageOrder
 	return h

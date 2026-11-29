@@ -111,19 +111,24 @@ func (r *GroupScheduler) Filter(_ context.Context, request *fwksched.InferenceRe
 	if request == nil {
 		return pods
 	}
-	if r.cfg.Disaggregation != "" && !anyServesDecode(pods) {
-		// THE PREFILL PROFILE (disaggregation). The loader injects the detector's Filter into EVERY
-		// profile, so this runs on the prefill candidates too: none of them is a seat, and none is ours
-		// to pin — pass them through without the seat lookup or the pass-through log.
-		return pods
-	}
 	engine, seated := r.sched.SeatEngineOfRequest(request.RequestID)
 	if !seated {
 		return pods
 	}
 	out := make([]fwksched.Endpoint, 0, 1)
 	for _, p := range pods {
-		if p != nil && endpointKey(p.GetMetadata()) == engine {
+		if p == nil {
+			continue
+		}
+		md := p.GetMetadata()
+		switch {
+		case endpointKey(md) == engine:
+			out = append(out, p)
+		case r.cfg.disaggregated() && md != nil && !servesDecode(md):
+			// THE PREFILL PROFILE (disaggregation). The loader injects the detector's Filter into EVERY
+			// profile: the pin applies to the decode-role candidates only, so a prefill pod is never
+			// filtered here, whatever the profile's order (the decode-filter has already removed them in the
+			// decode profile; the prefill-filter removes the seat in the prefill profile).
 			out = append(out, p)
 		}
 	}
@@ -135,16 +140,6 @@ func (r *GroupScheduler) Filter(_ context.Context, request *fwksched.InferenceRe
 		return pods
 	}
 	return out
-}
-
-// anyServesDecode reports whether any candidate is a decode-role endpoint (servesDecode).
-func anyServesDecode(pods []fwksched.Endpoint) bool {
-	for _, p := range pods {
-		if p != nil && p.GetMetadata() != nil && servesDecode(p.GetMetadata()) {
-			return true
-		}
-	}
-	return false
 }
 
 // PreRequest runs after the request leaves the queue (dispatch). It also puts the turn's

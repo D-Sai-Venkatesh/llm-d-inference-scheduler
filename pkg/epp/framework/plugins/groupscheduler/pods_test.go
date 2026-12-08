@@ -108,7 +108,7 @@ func TestSpaces(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := newTestScheduler(t, tt.params)
-			gpu, cpu := g.spaces(&pod{endpoint: newTestEndpoint("a", bylabel.RoleDecode, tt.metrics)})
+			gpu, cpu := g.kvSpaceTokens(&pod{endpoint: newTestEndpoint("a", bylabel.RoleDecode, tt.metrics)})
 			require.Equal(t, tt.wantGPU, gpu, "GPU space")
 			require.Equal(t, tt.wantCPU, cpu, "CPU tier space")
 		})

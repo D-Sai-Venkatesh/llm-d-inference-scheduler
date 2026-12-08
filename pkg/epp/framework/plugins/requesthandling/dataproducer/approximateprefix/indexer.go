@@ -43,7 +43,7 @@ type indexer struct {
 
 type podCache struct {
 	mu  sync.RWMutex
-	lru *hashLRU
+	lru *HashLRU
 	// capacityFromMetrics records whether the LRU's capacity came from the
 	// endpoint's metrics; see resizeIfNeeded.
 	capacityFromMetrics bool
@@ -53,7 +53,7 @@ type podCache struct {
 	// Pad to one 64-byte cache line. Without it podCache lands in the 48-byte
 	// size class, where caches straddle cache lines and concurrent RLocks on
 	// neighboring pods contend: about 15% slower matching in BenchmarkParallel.
-	_ [64 - unsafe.Sizeof(sync.RWMutex{}) - unsafe.Sizeof((*hashLRU)(nil)) - 2*unsafe.Sizeof(false)]byte
+	_ [64 - unsafe.Sizeof(sync.RWMutex{}) - unsafe.Sizeof((*HashLRU)(nil)) - 2*unsafe.Sizeof(false)]byte
 }
 
 // newIndexer initializes an indexer with size limits and starts cache size reporting.
@@ -89,7 +89,7 @@ func (i *indexer) podCacheFor(pod server) *podCache {
 	defer i.mu.Unlock()
 	if pc = i.pods[pod.ServerID]; pc == nil {
 		lruSize := i.lruSizeFor(pod)
-		pc = &podCache{lru: newHashLRU(lruSize), capacityFromMetrics: pod.CapacityFromMetrics}
+		pc = &podCache{lru: NewHashLRU(lruSize), capacityFromMetrics: pod.CapacityFromMetrics}
 		i.pods[pod.ServerID] = pc
 		i.logger.V(logutil.VERBOSE).Info("Created prefix index for pod",
 			"pod", pod.ServerID, "capacityBlocks", lruSize, "capacityFromMetrics", pod.CapacityFromMetrics)
@@ -222,15 +222,15 @@ func (i *indexer) matchLongestPrefixInto(hashes []blockHash, candidates []Server
 			continue
 		}
 		pc.mu.RLock()
-		res[j] = runLength(pc.lru, hashes)
+		res[j] = RunLength(pc.lru, hashes)
 		pc.mu.RUnlock()
 	}
 }
 
-// runLength returns the largest n such that the LRU holds hashes[n-1], relying
+// RunLength returns the largest n such that the LRU holds hashes[n-1], relying
 // on the contiguous run described on Add. It uses only Contains, which does not
 // update recency, so callers need only the pod's read lock.
-func runLength(l *hashLRU, hashes []blockHash) int {
+func RunLength(l *HashLRU, hashes []blockHash) int {
 	if !l.Contains(hashes[0]) {
 		return 0
 	}

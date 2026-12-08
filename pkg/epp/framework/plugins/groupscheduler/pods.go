@@ -21,13 +21,19 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 // pod is a decode pod that threads can be seated on.
 type pod struct {
-	endpoint fwkdl.Endpoint
-	threads  map[*thread]struct{}
+	endpoint      fwkdl.Endpoint
+	seatedThreads map[*thread]struct{}
+	// cache is the pod's index: an LRU of the hashes of the blocks the pod is
+	// expected to have cached, in blocks of blockSizeTokens tokens. It changes
+	// only when a request is sent to the pod, and by LRU eviction.
+	cache       *approximateprefix.HashLRU
+	seatedSpace seatedSpace
 }
 
 // RegisterDependencies subscribes the plugin to endpoint add and delete events.
@@ -60,30 +66,36 @@ func (g *GroupScheduler) Extract(_ context.Context, event fwkdl.EndpointEvent) e
 		if known && p.endpoint == event.Endpoint {
 			g.removePod(md.ID, p)
 		}
-	case !decodeCapable(md):
+	case !isDecodePod(md):
 		if known {
 			g.removePod(md.ID, p)
 		}
 	case known:
 		p.endpoint = event.Endpoint
 	default:
-		g.pods[md.ID] = &pod{endpoint: event.Endpoint, threads: map[*thread]struct{}{}}
+		g.pods[md.ID] = &pod{
+			endpoint:      event.Endpoint,
+			seatedThreads: map[*thread]struct{}{},
+			cache:         approximateprefix.NewHashLRU(0),
+			seatedSpace:   newSeatedSpace(),
+		}
 	}
 	return nil
 }
 
-// removePod drops the pod. Its threads lose their seats and are seated again
-// on their next request.
+// removePod drops the pod with its cache and seated space. Its threads lose
+// their seats and are seated again on their next request.
 func (g *GroupScheduler) removePod(id fwkdl.ID, p *pod) {
-	for t := range p.threads {
+	for t := range p.seatedThreads {
 		t.seat = nil
+		t.blocksOnSeat = nil
 	}
 	delete(g.pods, id)
 }
 
-// decodeCapable reports whether threads can be seated on the endpoint: it has
-// a decode role, or no role label.
-func decodeCapable(md *fwkdl.EndpointMetadata) bool {
+// isDecodePod reports whether threads can be seated on the endpoint: it has a
+// decode role, or no role label.
+func isDecodePod(md *fwkdl.EndpointMetadata) bool {
 	switch md.Labels[bylabel.RoleLabel] {
 	case "", bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 		return true
@@ -92,11 +104,11 @@ func decodeCapable(md *fwkdl.EndpointMetadata) bool {
 	}
 }
 
-// spaces returns the pod's GPU and CPU tier KV spaces in tokens. A configured
-// value wins. Otherwise the GPU space is the pod's cache block size times its
-// GPU blocks, zero until the pod reports them, and the CPU tier space is the
-// tier size the pod reports, or the GPU space while it reports none.
-func (g *GroupScheduler) spaces(p *pod) (gpuTokens, cpuTierTokens int) {
+// kvSpaceTokens returns the pod's GPU and CPU tier KV spaces in tokens. A
+// configured value wins. Otherwise the GPU space is the pod's cache block size
+// times its GPU blocks, zero until the pod reports them, and the CPU tier space
+// is the tier size the pod reports, or the GPU space while it reports none.
+func (g *GroupScheduler) kvSpaceTokens(p *pod) (gpuTokens, cpuTierTokens int) {
 	m := p.endpoint.GetMetrics()
 	gpuTokens = g.cfg.GPUSpaceTokens
 	if gpuTokens == 0 && m != nil {
@@ -110,4 +122,22 @@ func (g *GroupScheduler) spaces(p *pod) (gpuTokens, cpuTierTokens int) {
 		cpuTierTokens = gpuTokens
 	}
 	return gpuTokens, cpuTierTokens
+}
+
+// resizeCacheToCPUTier keeps the cache's capacity equal to the pod's CPU tier
+// space in blocks, so that the cache evicts when the pod would. The space is
+// often unknown when the pod is added and can grow when the pod first reports
+// its tier, so callers run this before each use of the cache.
+func (g *GroupScheduler) resizeCacheToCPUTier(p *pod) {
+	_, cpuTierTokens := g.kvSpaceTokens(p)
+	if n := cpuTierTokens / g.cfg.BlockSizeTokens; p.cache.Cap() != n {
+		p.cache.Resize(n)
+	}
+}
+
+// maxBlocksForSeatedThreads is the share of the pod's CPU tier space, in
+// blocks, that seated threads may take.
+func (g *GroupScheduler) maxBlocksForSeatedThreads(p *pod) int {
+	_, cpuTierTokens := g.kvSpaceTokens(p)
+	return int(g.cfg.CPUTierSpaceFraction*float64(cpuTierTokens)) / g.cfg.BlockSizeTokens
 }

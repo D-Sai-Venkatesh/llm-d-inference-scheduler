@@ -24,6 +24,7 @@ import (
 const (
 	defaultGPUSpaceFraction     = 0.80
 	defaultCPUTierSpaceFraction = 0.95
+	defaultBlockSizeTokens      = 64
 )
 
 // config holds the plugin parameters. A space left at zero is taken from what
@@ -42,10 +43,17 @@ type config struct {
 	// MaxNumSeqs is the model server's limit on running requests. When zero
 	// only the KV spaces limit dispatch.
 	MaxNumSeqs int `json:"maxNumSeqs,omitempty"`
+	// BlockSizeTokens is the number of tokens per block in the scheduler's
+	// index. It need not match the model server's block size.
+	BlockSizeTokens int `json:"blockSizeTokens,omitempty"`
 }
 
 func defaultConfig() config {
-	return config{GPUSpaceFraction: defaultGPUSpaceFraction, CPUTierSpaceFraction: defaultCPUTierSpaceFraction}
+	return config{
+		GPUSpaceFraction:     defaultGPUSpaceFraction,
+		CPUTierSpaceFraction: defaultCPUTierSpaceFraction,
+		BlockSizeTokens:      defaultBlockSizeTokens,
+	}
 }
 
 func (c config) validate() error {
@@ -57,6 +65,9 @@ func (c config) validate() error {
 	}
 	if c.CPUTierSpaceFraction <= 0 || c.CPUTierSpaceFraction > 1 {
 		return fmt.Errorf("cpuTierSpaceFraction must be in (0, 1], got %v", c.CPUTierSpaceFraction)
+	}
+	if c.BlockSizeTokens <= 0 {
+		return fmt.Errorf("blockSizeTokens must be positive, got %d", c.BlockSizeTokens)
 	}
 	return nil
 }

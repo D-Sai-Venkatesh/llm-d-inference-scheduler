@@ -49,8 +49,8 @@ type GroupScheduler struct {
 	mu       sync.Mutex
 	pods     map[fwkdl.ID]*pod
 	sessions map[string]*session
-	// running is keyed by request id.
-	running map[string]runningRequest
+	// runningRequests is keyed by request id.
+	runningRequests map[string]runningRequest
 }
 
 // Factory builds a GroupScheduler from its parameters.
@@ -65,11 +65,11 @@ func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkp
 		return nil, fmt.Errorf("invalid parameters of the '%s' plugin: %w", PluginType, err)
 	}
 	return &GroupScheduler{
-		typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
-		cfg:       cfg,
-		pods:      map[fwkdl.ID]*pod{},
-		sessions:  map[string]*session{},
-		running:   map[string]runningRequest{},
+		typedName:       fwkplugin.TypedName{Type: PluginType, Name: name},
+		cfg:             cfg,
+		pods:            map[fwkdl.ID]*pod{},
+		sessions:        map[string]*session{},
+		runningRequests: map[string]runningRequest{},
 	}, nil
 }
 

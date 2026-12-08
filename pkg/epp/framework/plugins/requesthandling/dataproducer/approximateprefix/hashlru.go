@@ -16,22 +16,22 @@ limitations under the License.
 
 package approximateprefix
 
-// nodeNil is the prev/next sentinel. newHashLRU keeps capacity at or below it,
+// nodeNil is the prev/next sentinel. NewHashLRU keeps capacity at or below it,
 // so node indexes stay below it.
 const nodeNil = ^uint32(0)
 
 // hashNode is one cached block hash and its LRU links, which are indexes into
-// hashLRU.nodes.
+// HashLRU.nodes.
 type hashNode struct {
 	key        blockHash
 	prev, next uint32
 }
 
-// hashLRU is one pod's block-hash set with LRU eviction. index maps a hash to
+// HashLRU is one pod's block-hash set with LRU eviction. index maps a hash to
 // its node. nodes grows with inserts up to capacity; after that, each new hash
 // reuses the evicted node. head is the most recently added or refreshed hash;
 // tail is the next eviction. Contains does not move a hit.
-type hashLRU struct {
+type HashLRU struct {
 	index    map[blockHash]uint32
 	nodes    []hashNode
 	capacity int
@@ -39,8 +39,8 @@ type hashLRU struct {
 	tail     uint32
 }
 
-func newHashLRU(capacity int) *hashLRU {
-	return &hashLRU{
+func NewHashLRU(capacity int) *HashLRU {
+	return &HashLRU{
 		index:    make(map[blockHash]uint32),
 		capacity: clampCapacity(capacity),
 		head:     nodeNil,
@@ -54,7 +54,7 @@ func clampCapacity(capacity int) int {
 	return int(min(uint64(max(capacity, 0)), uint64(nodeNil))) // #nosec G115 -- bounded by capacity, an int.
 }
 
-func (c *hashLRU) Cap() int { return c.capacity }
+func (c *HashLRU) Cap() int { return c.capacity }
 
 // Resize sets the capacity. Growing, or shrinking to no fewer than the
 // allocated nodes, only updates the limit: nodes are allocated lazily. Below
@@ -62,7 +62,7 @@ func (c *hashLRU) Cap() int { return c.capacity }
 // order. The rebuild keeps nodes dense, which Add relies on: once nodes reaches
 // capacity, Add only reuses the tail node, so freeing nodes in place would
 // strand them.
-func (c *hashLRU) Resize(capacity int) {
+func (c *HashLRU) Resize(capacity int) {
 	capacity = clampCapacity(capacity)
 	if capacity >= len(c.nodes) {
 		c.capacity = capacity
@@ -72,16 +72,16 @@ func (c *hashLRU) Resize(capacity int) {
 	for i := c.head; i != nodeNil && len(keep) < capacity; i = c.nodes[i].next {
 		keep = append(keep, c.nodes[i].key)
 	}
-	rebuilt := newHashLRU(capacity)
+	rebuilt := NewHashLRU(capacity)
 	for j := len(keep) - 1; j >= 0; j-- { // oldest first, so the newest ends at head
 		rebuilt.Add(keep[j])
 	}
 	*c = *rebuilt
 }
 
-func (c *hashLRU) Len() int { return len(c.index) }
+func (c *HashLRU) Len() int { return len(c.index) }
 
-func (c *hashLRU) Contains(key blockHash) bool {
+func (c *HashLRU) Contains(key blockHash) bool {
 	_, ok := c.index[key]
 	return ok
 }
@@ -89,7 +89,7 @@ func (c *hashLRU) Contains(key blockHash) bool {
 // Add inserts key as most recent, or refreshes it if it is already present.
 // It reports whether the key was newly inserted rather than refreshed.
 // At capacity the least recently added or refreshed key is evicted first.
-func (c *hashLRU) Add(key blockHash) bool {
+func (c *HashLRU) Add(key blockHash) bool {
 	if c.capacity <= 0 {
 		return false
 	}
@@ -114,7 +114,7 @@ func (c *hashLRU) Add(key blockHash) bool {
 
 // Remove deletes key if present. The freed node slot is reclaimed by moving
 // the last node into it, so deletions do not shrink the usable capacity.
-func (c *hashLRU) Remove(key blockHash) {
+func (c *HashLRU) Remove(key blockHash) {
 	i, ok := c.index[key]
 	if !ok {
 		return
@@ -142,7 +142,7 @@ func (c *hashLRU) Remove(key blockHash) {
 	c.nodes = c.nodes[:last]
 }
 
-func (c *hashLRU) moveFront(i uint32) {
+func (c *HashLRU) moveFront(i uint32) {
 	if c.head == i {
 		return
 	}
@@ -150,7 +150,7 @@ func (c *hashLRU) moveFront(i uint32) {
 	c.pushFront(i)
 }
 
-func (c *hashLRU) pushFront(i uint32) {
+func (c *HashLRU) pushFront(i uint32) {
 	c.nodes[i].prev = nodeNil
 	c.nodes[i].next = c.head
 	if c.head == nodeNil {
@@ -161,7 +161,7 @@ func (c *hashLRU) pushFront(i uint32) {
 	c.head = i
 }
 
-func (c *hashLRU) unlink(i uint32) {
+func (c *HashLRU) unlink(i uint32) {
 	prev, next := c.nodes[i].prev, c.nodes[i].next
 	if prev == nodeNil {
 		c.head = next

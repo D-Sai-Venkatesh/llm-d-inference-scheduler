@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -40,7 +41,7 @@ type lifecycleStep struct {
 }
 
 func newTestRequest(id, agent, thread string) *fwksched.InferenceRequest {
-	r := &fwksched.InferenceRequest{RequestID: id}
+	r := &fwksched.InferenceRequest{RequestID: id, Headers: map[string]string{reqcommon.RequestIDHeaderKey: id}}
 	if agent != "" {
 		r.PutAttribute(agentidentity.AgentIdentityKey, agent)
 		r.PutAttribute(agentidentity.ThreadIDKey, thread)
@@ -87,8 +88,10 @@ func TestRequestLifecycle(t *testing.T) {
 			wantLastResponse: map[string]int{"A/A": 0},
 		},
 		{
-			name:  "request_without_agent_id_is_not_tracked",
-			steps: []lifecycleStep{sent("r1", "", "", "p1")},
+			name:             "request_without_agent_id_is_its_own_session",
+			steps:            []lifecycleStep{sent("r1", "", "", "p1")},
+			wantRunning:      map[string]string{"r1": "default/p1"},
+			wantLastResponse: map[string]int{"r1/r1": 0},
 		},
 		{
 			name:  "end_of_unknown_request_is_ignored",
@@ -115,7 +118,7 @@ func TestRequestLifecycle(t *testing.T) {
 				g.ResponseBody(t.Context(), request, response, nil)
 			}
 			var gotRunning map[string]string
-			for id, r := range g.running {
+			for id, r := range g.runningRequests {
 				if gotRunning == nil {
 					gotRunning = map[string]string{}
 				}

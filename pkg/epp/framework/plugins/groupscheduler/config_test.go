@@ -33,6 +33,7 @@ func TestFactoryRejectsInvalidParameters(t *testing.T) {
 		{name: "negative_max_num_seqs", params: `{"maxNumSeqs":-1}`},
 		{name: "zero_gpu_space_fraction", params: `{"gpuSpaceFraction":0}`},
 		{name: "cpu_tier_space_fraction_above_one", params: `{"cpuTierSpaceFraction":1.5}`},
+		{name: "zero_block_size", params: `{"blockSizeTokens":0}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -35,7 +35,7 @@ func TestHashNodeIs16Bytes(t *testing.T) {
 }
 
 func TestHashLRUGrowsWithInserts(t *testing.T) {
-	c := newHashLRU(1 << 30)
+	c := NewHashLRU(1 << 30)
 	c.Add(1)
 	c.Add(2)
 	if len(c.nodes) != 2 || c.Len() != 2 {
@@ -45,7 +45,7 @@ func TestHashLRUGrowsWithInserts(t *testing.T) {
 
 func TestHashLRUCapsCapacityAtNodeIndexRange(t *testing.T) {
 	want := int(min(uint64(math.MaxInt), uint64(nodeNil)))
-	c := newHashLRU(math.MaxInt)
+	c := NewHashLRU(math.MaxInt)
 	if c.capacity != want {
 		t.Fatalf("capacity %d, want %d", c.capacity, want)
 	}
@@ -56,7 +56,7 @@ func TestHashLRUCapsCapacityAtNodeIndexRange(t *testing.T) {
 }
 
 func TestHashLRUZeroCapacity(t *testing.T) {
-	c := newHashLRU(0)
+	c := NewHashLRU(0)
 	c.Add(1)
 	if c.Contains(1) || c.Len() != 0 {
 		t.Fatalf("len %d contains %v", c.Len(), c.Contains(1))
@@ -64,7 +64,7 @@ func TestHashLRUZeroCapacity(t *testing.T) {
 }
 
 func TestHashLRUAddReportsInsertion(t *testing.T) {
-	c := newHashLRU(2)
+	c := NewHashLRU(2)
 	if !c.Add(1) {
 		t.Fatal("adding a new key reports insertion")
 	}
@@ -86,7 +86,7 @@ func TestHashLRUAddReportsInsertion(t *testing.T) {
 	if c.Contains(2) {
 		t.Fatal("the least recently added key should have been evicted")
 	}
-	if newHashLRU(0).Add(1) {
+	if NewHashLRU(0).Add(1) {
 		t.Fatal("a zero-capacity LRU inserts nothing")
 	}
 }
@@ -101,7 +101,7 @@ func TestHashLRUMatchesSimpleLRU(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := newHashLRU(capacity)
+			got := NewHashLRU(capacity)
 			rng := rand.New(rand.NewPCG(1, uint64(capacity)))
 			const space = 64
 			for op := range 8000 {
@@ -140,7 +140,7 @@ func TestHashLRUMatchesSimpleLRU(t *testing.T) {
 }
 
 func TestHashLRURemove(t *testing.T) {
-	c := newHashLRU(4)
+	c := NewHashLRU(4)
 	c.Add(1)
 	c.Add(2)
 	c.Add(3)
@@ -186,7 +186,7 @@ func TestHashLRURemoveMatchesSimpleLRU(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := newHashLRU(capacity)
+			got := NewHashLRU(capacity)
 			rng := rand.New(rand.NewPCG(7, uint64(capacity)))
 			const space = 64
 			for op := range 8000 {
@@ -213,7 +213,7 @@ func TestHashLRURemoveMatchesSimpleLRU(t *testing.T) {
 	}
 }
 
-func assertSameOldest(t *testing.T, op int, ref *simplelru.LRU[blockHash, struct{}], got *hashLRU) {
+func assertSameOldest(t *testing.T, op int, ref *simplelru.LRU[blockHash, struct{}], got *HashLRU) {
 	t.Helper()
 	want, _, wantOK := ref.GetOldest()
 	have, haveOK := oldestKey(got)
@@ -222,7 +222,7 @@ func assertSameOldest(t *testing.T, op int, ref *simplelru.LRU[blockHash, struct
 	}
 }
 
-func oldestKey(c *hashLRU) (blockHash, bool) {
+func oldestKey(c *HashLRU) (blockHash, bool) {
 	if c.tail == nodeNil {
 		return 0, false
 	}
@@ -256,7 +256,7 @@ func BenchmarkHashLRUContainsHit(b *testing.B) {
 		{
 			name: "hashLRU",
 			new: func() func(blockHash) bool {
-				lru := newHashLRU(benchmarkHashLRUCapacity)
+				lru := NewHashLRU(benchmarkHashLRUCapacity)
 				for i := range benchmarkHashLRUCapacity {
 					lru.Add(benchmarkHashKey(i))
 				}
@@ -298,7 +298,7 @@ func BenchmarkHashLRUReplaceAfterFull(b *testing.B) {
 		{
 			name: "hashLRU",
 			new: func() func(blockHash) {
-				lru := newHashLRU(benchmarkHashLRUCapacity)
+				lru := NewHashLRU(benchmarkHashLRUCapacity)
 				for i := range benchmarkHashLRUCapacity {
 					lru.Add(benchmarkHashKey(i))
 				}
@@ -360,7 +360,7 @@ func BenchmarkHashLRURetainedHeap(b *testing.B) {
 			})
 			b.Run("hashLRU", func(b *testing.B) {
 				measure(b, func() any {
-					lru := newHashLRU(capacity)
+					lru := NewHashLRU(capacity)
 					for _, key := range keys {
 						lru.Add(key)
 					}
@@ -372,7 +372,7 @@ func BenchmarkHashLRURetainedHeap(b *testing.B) {
 }
 
 // keysByRecency returns the cached hashes from most to least recent.
-func keysByRecency(c *hashLRU) []blockHash {
+func keysByRecency(c *HashLRU) []blockHash {
 	var keys []blockHash
 	for i := c.head; i != nodeNil; i = c.nodes[i].next {
 		keys = append(keys, c.nodes[i].key)
@@ -381,7 +381,7 @@ func keysByRecency(c *hashLRU) []blockHash {
 }
 
 func TestHashLRUResizeGrowKeepsEntries(t *testing.T) {
-	c := newHashLRU(3)
+	c := NewHashLRU(3)
 	for k := range blockHash(5) {
 		c.Add(k) // 2, 3, 4 remain
 	}
@@ -398,7 +398,7 @@ func TestHashLRUResizeGrowKeepsEntries(t *testing.T) {
 }
 
 func TestHashLRUResizeShrinkKeepsMostRecent(t *testing.T) {
-	c := newHashLRU(5)
+	c := NewHashLRU(5)
 	for k := range blockHash(5) {
 		c.Add(k)
 	}
@@ -417,7 +417,7 @@ func TestHashLRUResizeShrinkKeepsMostRecent(t *testing.T) {
 }
 
 func TestHashLRUResizeShrinkAboveLenOnlyLowersLimit(t *testing.T) {
-	c := newHashLRU(100)
+	c := NewHashLRU(100)
 	c.Add(1)
 	c.Add(2)
 	c.Resize(3)

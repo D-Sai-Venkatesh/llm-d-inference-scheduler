@@ -1,0 +1,137 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package groupscheduler
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
+)
+
+// lifecycleStep is one hook call: PreRequest when sentTo names a pod,
+// otherwise a ResponseBody call.
+type lifecycleStep struct {
+	request      string
+	agent        string
+	thread       string
+	sentTo       string
+	endOfStream  bool
+	outputTokens int
+}
+
+func newTestRequest(id, agent, thread string) *fwksched.InferenceRequest {
+	r := &fwksched.InferenceRequest{RequestID: id}
+	if agent != "" {
+		r.PutAttribute(agentidentity.AgentIdentityKey, agent)
+		r.PutAttribute(agentidentity.ThreadIDKey, thread)
+	}
+	return r
+}
+
+func sentToPod(name string) *fwksched.SchedulingResult {
+	ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "default", Name: name}}, nil, nil)
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+	}
+}
+
+func TestRequestLifecycle(t *testing.T) {
+	sent := func(request, agent, thread, pod string) lifecycleStep {
+		return lifecycleStep{request: request, agent: agent, thread: thread, sentTo: pod}
+	}
+	ended := func(request string, outputTokens int) lifecycleStep {
+		return lifecycleStep{request: request, endOfStream: true, outputTokens: outputTokens}
+	}
+	tests := []struct {
+		name             string
+		steps            []lifecycleStep
+		wantRunning      map[string]string
+		wantLastResponse map[string]int
+	}{
+		{
+			name:             "ended_request_sets_last_response",
+			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), ended("r1", 300)},
+			wantLastResponse: map[string]int{"A/A": 300},
+		},
+		{
+			name:             "next_request_clears_last_response",
+			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), ended("r1", 300), sent("r2", "A", "A", "p1")},
+			wantRunning:      map[string]string{"r2": "default/p1"},
+			wantLastResponse: map[string]int{"A/A": 0},
+		},
+		{
+			name:             "non_final_call_keeps_request_running",
+			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), {request: "r1"}},
+			wantRunning:      map[string]string{"r1": "default/p1"},
+			wantLastResponse: map[string]int{"A/A": 0},
+		},
+		{
+			name:  "request_without_agent_id_is_not_tracked",
+			steps: []lifecycleStep{sent("r1", "", "", "p1")},
+		},
+		{
+			name:  "end_of_unknown_request_is_ignored",
+			steps: []lifecycleStep{ended("r9", 100)},
+		},
+		{
+			name:             "two_threads_of_one_session",
+			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), sent("r2", "A", "A-sub1", "p2"), ended("r2", 50)},
+			wantRunning:      map[string]string{"r1": "default/p1"},
+			wantLastResponse: map[string]int{"A/A": 0, "A/A-sub1": 50},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newTestScheduler(t, "")
+			for _, s := range tt.steps {
+				request := newTestRequest(s.request, s.agent, s.thread)
+				if s.sentTo != "" {
+					require.NoError(t, g.PreRequest(t.Context(), request, sentToPod(s.sentTo)))
+					continue
+				}
+				response := &fwkrh.Response{EndOfStream: s.endOfStream}
+				response.Usage.CompletionTokens = s.outputTokens
+				g.ResponseBody(t.Context(), request, response, nil)
+			}
+			var gotRunning map[string]string
+			for id, r := range g.running {
+				if gotRunning == nil {
+					gotRunning = map[string]string{}
+				}
+				gotRunning[id] = r.pod.String()
+			}
+			var gotLastResponse map[string]int
+			for agent, s := range g.sessions {
+				for id, th := range s.threads {
+					if gotLastResponse == nil {
+						gotLastResponse = map[string]int{}
+					}
+					gotLastResponse[agent+"/"+id] = th.lastResponseTokens
+				}
+			}
+			require.Equal(t, tt.wantRunning, gotRunning, "running requests")
+			require.Equal(t, tt.wantLastResponse, gotLastResponse, "last response tokens")
+		})
+	}
+}

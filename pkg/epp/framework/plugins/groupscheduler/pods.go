@@ -27,6 +27,7 @@ import (
 // pod is a decode pod that threads can be seated on.
 type pod struct {
 	endpoint fwkdl.Endpoint
+	threads  map[*thread]struct{}
 }
 
 // RegisterDependencies subscribes the plugin to endpoint add and delete events.
@@ -48,31 +49,42 @@ func (g *GroupScheduler) Extract(_ context.Context, event fwkdl.EndpointEvent) e
 	if event.Endpoint == nil || event.Endpoint.GetMetadata() == nil {
 		return nil
 	}
-	id := event.Endpoint.GetMetadata().ID
+	md := event.Endpoint.GetMetadata()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	p, known := g.pods[id]
+	p, known := g.pods[md.ID]
 	switch {
 	case event.Type == fwkdl.EventDelete:
 		// A delete for an endpoint object the list no longer holds belongs to a
 		// pod that was replaced under the same name.
 		if known && p.endpoint == event.Endpoint {
-			delete(g.pods, id)
+			g.removePod(md.ID, p)
 		}
-	case !decodeCapable(event.Endpoint):
-		delete(g.pods, id)
+	case !decodeCapable(md):
+		if known {
+			g.removePod(md.ID, p)
+		}
 	case known:
 		p.endpoint = event.Endpoint
 	default:
-		g.pods[id] = &pod{endpoint: event.Endpoint}
+		g.pods[md.ID] = &pod{endpoint: event.Endpoint, threads: map[*thread]struct{}{}}
 	}
 	return nil
 }
 
+// removePod drops the pod. Its threads lose their seats and are seated again
+// on their next request.
+func (g *GroupScheduler) removePod(id fwkdl.ID, p *pod) {
+	for t := range p.threads {
+		t.seat = nil
+	}
+	delete(g.pods, id)
+}
+
 // decodeCapable reports whether threads can be seated on the endpoint: it has
 // a decode role, or no role label.
-func decodeCapable(ep fwkdl.Endpoint) bool {
-	switch ep.GetMetadata().Labels[bylabel.RoleLabel] {
+func decodeCapable(md *fwkdl.EndpointMetadata) bool {
+	switch md.Labels[bylabel.RoleLabel] {
 	case "", bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 		return true
 	default:

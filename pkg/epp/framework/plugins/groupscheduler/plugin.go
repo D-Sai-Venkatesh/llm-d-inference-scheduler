@@ -26,22 +26,31 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 // PluginType is the plugin type registered with the framework.
 const PluginType = "group-scheduler"
 
 var (
-	_ fwkdl.Registrant        = &GroupScheduler{}
-	_ fwkdl.EndpointExtractor = &GroupScheduler{}
+	_ fwkdl.Registrant            = &GroupScheduler{}
+	_ fwkdl.EndpointExtractor     = &GroupScheduler{}
+	_ fwkplugin.ConsumerPlugin    = &GroupScheduler{}
+	_ fwkrh.PreRequest            = &GroupScheduler{}
+	_ fwkrh.ResponseBodyProcessor = &GroupScheduler{}
+	_ fwksched.Filter             = &GroupScheduler{}
 )
 
 type GroupScheduler struct {
 	typedName fwkplugin.TypedName
 	cfg       config
 
-	mu   sync.Mutex
-	pods map[fwkdl.ID]*pod
+	mu       sync.Mutex
+	pods     map[fwkdl.ID]*pod
+	sessions map[string]*session
+	// running is keyed by request id.
+	running map[string]runningRequest
 }
 
 // Factory builds a GroupScheduler from its parameters.
@@ -59,6 +68,8 @@ func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkp
 		typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
 		cfg:       cfg,
 		pods:      map[fwkdl.ID]*pod{},
+		sessions:  map[string]*session{},
+		running:   map[string]runningRequest{},
 	}, nil
 }
 

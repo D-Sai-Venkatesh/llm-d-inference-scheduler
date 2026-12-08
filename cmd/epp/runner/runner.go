@@ -106,6 +106,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/peerdemand"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/groupscheduler"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/latencyslo"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/probabilisticadmitter"
@@ -903,6 +904,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(softreflectiveceiling.PolicyType, fwkplugin.StabilityAlpha, softreflectiveceiling.Factory)
 	fwkplugin.RegisterWithPluginDependencies(peerdemand.PolicyType, fwkplugin.StabilityAlpha,
 		peerdemand.PolicyFactory, peerdemand.PolicyConfigParser)
+	fwkplugin.Register(groupscheduler.PluginType, fwkplugin.StabilityAlpha, groupscheduler.Factory)
 
 	// Register Request level data producer plugins as defaults for their respective data keys.
 	// Beta

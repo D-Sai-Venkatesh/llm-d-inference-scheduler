@@ -1,0 +1,67 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package groupscheduler admits agent sessions and seats each of their
+// threads on one pod, so that a seated thread's KV cache is not pushed out by
+// other sessions. Each pod admits sessions only while they fit its KV budget.
+package groupscheduler
+
+import (
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+)
+
+// PluginType is the plugin type registered with the framework.
+const PluginType = "group-scheduler"
+
+var (
+	_ fwkdl.Registrant        = &GroupScheduler{}
+	_ fwkdl.EndpointExtractor = &GroupScheduler{}
+)
+
+type GroupScheduler struct {
+	typedName fwkplugin.TypedName
+	cfg       config
+
+	mu   sync.Mutex
+	pods map[fwkdl.ID]*pod
+}
+
+// Factory builds a GroupScheduler from its parameters.
+func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	cfg := defaultConfig()
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&cfg); err != nil {
+			return nil, fmt.Errorf("failed to parse the parameters of the '%s' plugin: %w", PluginType, err)
+		}
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("invalid parameters of the '%s' plugin: %w", PluginType, err)
+	}
+	return &GroupScheduler{
+		typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
+		cfg:       cfg,
+		pods:      map[fwkdl.ID]*pod{},
+	}, nil
+}
+
+func (g *GroupScheduler) TypedName() fwkplugin.TypedName {
+	return g.typedName
+}

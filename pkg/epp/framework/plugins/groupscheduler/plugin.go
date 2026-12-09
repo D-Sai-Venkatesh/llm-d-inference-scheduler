@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -34,12 +35,16 @@ import (
 const PluginType = "group-scheduler"
 
 var (
-	_ fwkdl.Registrant            = &GroupScheduler{}
-	_ fwkdl.EndpointExtractor     = &GroupScheduler{}
-	_ fwkplugin.ConsumerPlugin    = &GroupScheduler{}
-	_ fwkrh.PreRequest            = &GroupScheduler{}
-	_ fwkrh.ResponseBodyProcessor = &GroupScheduler{}
-	_ fwksched.Filter             = &GroupScheduler{}
+	_ fwkdl.Registrant               = &GroupScheduler{}
+	_ fwkdl.EndpointExtractor        = &GroupScheduler{}
+	_ fwkplugin.ConsumerPlugin       = &GroupScheduler{}
+	_ fwkplugin.ProducerPlugin       = &GroupScheduler{}
+	_ fwkrh.RequestHeaderProcessor   = &GroupScheduler{}
+	_ flowcontrol.FairnessPolicy     = &GroupScheduler{}
+	_ flowcontrol.SaturationDetector = &GroupScheduler{}
+	_ fwksched.Filter                = &GroupScheduler{}
+	_ fwkrh.PreRequest               = &GroupScheduler{}
+	_ fwkrh.ResponseBodyProcessor    = &GroupScheduler{}
 )
 
 type GroupScheduler struct {
@@ -51,6 +56,8 @@ type GroupScheduler struct {
 	sessions map[string]*session
 	// runningRequests is keyed by request id.
 	runningRequests map[string]runningRequest
+
+	warnRequestWithoutTokens sync.Once
 }
 
 // Factory builds a GroupScheduler from its parameters.

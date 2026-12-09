@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -35,17 +36,30 @@ type lifecycleStep struct {
 	request      string
 	agent        string
 	thread       string
+	untracked    bool
 	sentTo       string
 	endOfStream  bool
 	outputTokens int
 }
 
-func newTestRequest(id, agent, thread string) *fwksched.InferenceRequest {
-	r := &fwksched.InferenceRequest{RequestID: id, Headers: map[string]string{reqcommon.RequestIDHeaderKey: id}}
+// newTestRequest returns a request of agent/thread that went through
+// RequestHeader. With tokens it carries them and gets prompt blocks, so the
+// group tracks it; without, it is not tracked.
+func newTestRequest(t *testing.T, g *GroupScheduler, id, agent, thread string, tokens []uint32) *fwksched.InferenceRequest {
+	t.Helper()
+	r := &fwksched.InferenceRequest{
+		RequestID: id,
+		Headers:   map[string]string{reqcommon.RequestIDHeaderKey: id},
+		Body:      &fwkrequest.InferenceRequestBody{},
+	}
 	if agent != "" {
 		r.PutAttribute(agentidentity.AgentIdentityKey, agent)
 		r.PutAttribute(agentidentity.ThreadIDKey, thread)
 	}
+	if tokens != nil {
+		r.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest([][]uint32{tokens})
+	}
+	require.NoError(t, g.RequestHeader(t.Context(), r))
 	return r
 }
 
@@ -76,12 +90,6 @@ func TestRequestLifecycle(t *testing.T) {
 			wantLastResponse: map[string]int{"A/A": 300},
 		},
 		{
-			name:             "next_request_clears_last_response",
-			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), ended("r1", 300), sent("r2", "A", "A", "p1")},
-			wantRunning:      map[string]string{"r2": "default/p1"},
-			wantLastResponse: map[string]int{"A/A": 0},
-		},
-		{
 			name:             "non_final_call_keeps_request_running",
 			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), {request: "r1"}},
 			wantRunning:      map[string]string{"r1": "default/p1"},
@@ -98,6 +106,10 @@ func TestRequestLifecycle(t *testing.T) {
 			steps: []lifecycleStep{ended("r9", 100)},
 		},
 		{
+			name:  "request_without_tokens_is_not_tracked",
+			steps: []lifecycleStep{{request: "r1", agent: "A", thread: "A", untracked: true, sentTo: "p1"}, ended("r1", 300)},
+		},
+		{
 			name:             "two_threads_of_one_session",
 			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), sent("r2", "A", "A-sub1", "p2"), ended("r2", 50)},
 			wantRunning:      map[string]string{"r1": "default/p1"},
@@ -108,7 +120,11 @@ func TestRequestLifecycle(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			g := newTestScheduler(t, "")
 			for _, s := range tt.steps {
-				request := newTestRequest(s.request, s.agent, s.thread)
+				tokens := []uint32{1, 2, 3}
+				if s.untracked {
+					tokens = nil
+				}
+				request := newTestRequest(t, g, s.request, s.agent, s.thread, tokens)
 				if s.sentTo != "" {
 					require.NoError(t, g.PreRequest(t.Context(), request, sentToPod(s.sentTo)))
 					continue

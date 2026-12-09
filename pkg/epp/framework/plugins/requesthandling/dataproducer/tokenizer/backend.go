@@ -47,7 +47,7 @@ type tokenInputProducer interface {
 // passthroughBackend accepts only pre-tokenized Generate requests that already
 // carry exact engine token IDs (token-array Completions, token-array
 // Embeddings, and kv_transfer_params.prompt_token_ids are handled before
-// backend dispatch by clientPromptTokenIDs, and pre-populated TokenizedRequest
+// backend dispatch by ClientPromptTokenIDs, and pre-populated TokenizedRequest
 // skips Produce). Text prompts return errUnsupportedBody so pseudo-tokens never
 // reach exact-token consumers.
 type passthroughBackend struct{}

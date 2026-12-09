@@ -18,22 +18,30 @@ package groupscheduler
 
 import (
 	"context"
-	"math"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
-	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
-	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 )
 
 // session is one agent conversation: the requests that carry one agent id.
 type session struct {
 	threads map[string]*thread
+}
+
+// isAdmitted reports whether the session holds a seat. It is admitted when its
+// first thread is seated, and stays admitted while any of its threads is.
+func (s *session) isAdmitted() bool {
+	for _, t := range s.threads {
+		if t.seat != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // thread is one stream of requests inside a session: the main conversation or
@@ -60,24 +68,22 @@ type runningRequest struct {
 	pod    fwkdl.ID
 }
 
-// Consumes declares the agent and thread ids and the tokenized prompt as
-// required, so configuration loading fails when no agent-identity plugin
-// publishes the ids, and a token producer is created when none is configured.
+// Consumes declares the agent and thread ids as required, so configuration
+// loading fails when no agent-identity plugin publishes them.
 func (g *GroupScheduler) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			agentidentity.AgentIdentityKey:       "",
-			agentidentity.ThreadIDKey:            "",
-			tokenproducer.TokenizedPromptDataKey: fwkrequest.TokenizedRequest{},
+			agentidentity.AgentIdentityKey: "",
+			agentidentity.ThreadIDKey:      "",
 		},
 	}
 }
 
-// findOrCreateThread returns the request's thread, creating it and its
-// session on first sight. A request without an agent id is a session of its
-// own, keyed by its x-request-id header, which a coordinator sends unchanged on
-// every call of a turn. The caller holds g.mu.
-func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) *thread {
+// findOrCreateThread returns the request's session and thread, creating them
+// on first sight. A request without an agent id is a session of its own, keyed
+// by its x-request-id header, which a coordinator sends unchanged on every call
+// of a turn. The caller holds g.mu.
+func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) (*session, *thread) {
 	agentID, _ := fwksched.ReadRequestAttribute[string](request, agentidentity.AgentIdentityKey)
 	threadID, _ := fwksched.ReadRequestAttribute[string](request, agentidentity.ThreadIDKey)
 	if agentID == "" {
@@ -85,7 +91,7 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 		threadID = agentID
 	}
 	if agentID == "" {
-		return nil
+		return nil, nil
 	}
 	s := g.sessions[agentID]
 	if s == nil {
@@ -97,34 +103,32 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 		t = &thread{}
 		s.threads[threadID] = t
 	}
-	return t
+	return s, t
 }
 
-// PreRequest records a request as running on the pod it is sent to and adds
-// its prompt blocks to that pod's cache. When the pod is the thread's seat,
-// the blocks also count in the pod's seated space.
-func (g *GroupScheduler) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
+// PreRequest records a request as running on the pod it is sent to, and adds
+// its prompt blocks to that pod's cache: the pod now holds them, whether or not
+// it is the thread's seat. A request the group does not track is skipped.
+func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	target := result.PrimaryEndpoint()
 	if request == nil || target == nil || target.GetMetadata() == nil {
 		return nil
 	}
-	prompts := prefixhash.GetBlockHashes(ctx, request, g.cfg.BlockSizeTokens, math.MaxInt)
+	blocks, tracked := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey)
+	if !tracked {
+		return nil
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	t := g.findOrCreateThread(request)
+	_, t := g.findOrCreateThread(request)
 	if t == nil {
 		return nil
 	}
 	id := target.GetMetadata().ID
 	if p := g.pods[id]; p != nil {
 		g.resizeCacheToCPUTier(p)
-		addPromptsToCache(p.cache, prompts)
-		if t.seat == p {
-			p.seatedSpace.replaceThreadBlocks(t.blocksOnSeat, prompts)
-			t.blocksOnSeat = prompts
-		}
+		addPromptsToCache(p.cache, blocks.prompts)
 	}
-	t.lastResponseTokens = 0
 	g.runningRequests[request.RequestID] = runningRequest{thread: t, pod: id}
 	return nil
 }

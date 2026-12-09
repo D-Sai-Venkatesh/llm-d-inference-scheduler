@@ -17,30 +17,34 @@ limitations under the License.
 package groupscheduler
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
-// seatStep adds or deletes a decode pod, or filters a request of agent/thread
-// over the named candidates and expects the named pods back.
+// seatStep adds or deletes a decode pod, seats agent/thread on seatOn, or
+// filters a request of agent/thread over the named candidates and expects the
+// named pods back.
 type seatStep struct {
 	addPod     string
 	deletePod  string
+	seatOn     string
 	agent      string
 	thread     string
+	untracked  bool
 	candidates []string
 	want       []string
 }
 
 func TestFilterSeats(t *testing.T) {
+	seat := func(agent, thread, pod string) seatStep {
+		return seatStep{agent: agent, thread: thread, seatOn: pod}
+	}
 	filter := func(agent, thread string, candidates []string, want ...string) seatStep {
 		return seatStep{agent: agent, thread: thread, candidates: candidates, want: want}
 	}
@@ -50,41 +54,40 @@ func TestFilterSeats(t *testing.T) {
 		steps []seatStep
 	}{
 		{
-			name: "thread_stays_on_its_seat",
+			name:  "seated_thread_goes_to_its_seat",
+			steps: []seatStep{seat("A", "A", "p1"), filter("A", "A", both, "p1"), filter("A", "A", []string{"p2", "p1"}, "p1")},
+		},
+		{
+			name:  "thread_without_a_seat_keeps_every_candidate",
+			steps: []seatStep{filter("A", "A", both, "p1", "p2")},
+		},
+		{
+			name: "request_without_tokens_keeps_every_candidate",
 			steps: []seatStep{
-				filter("A", "A", both, "p1"),
-				filter("A", "A", []string{"p2", "p1"}, "p1"),
+				seat("A", "A", "p1"),
+				{agent: "A", thread: "A", untracked: true, candidates: both, want: both},
 			},
 		},
 		{
-			name:  "request_without_agent_id_is_seated",
-			steps: []seatStep{filter("", "", both, "p1")},
-		},
-		{
-			name: "seat_not_a_candidate_keeps_every_candidate_and_the_seat",
-			steps: []seatStep{
-				filter("A", "A", both, "p1"),
-				filter("A", "A", []string{"p2"}, "p2"),
-				filter("A", "A", both, "p1"),
-			},
+			name:  "seat_not_a_candidate_keeps_every_candidate",
+			steps: []seatStep{seat("A", "A", "p1"), filter("A", "A", []string{"p2"}, "p2")},
 		},
 		{
 			name: "deleted_pod_unseats_its_threads",
 			steps: []seatStep{
-				filter("A", "A", both, "p1"),
+				seat("A", "A", "p1"),
 				{deletePod: "p1"},
-				filter("A", "A", []string{"p2"}, "p2"),
 				{addPod: "p1"},
-				filter("A", "A", both, "p2"),
+				filter("A", "A", both, "p1", "p2"),
 			},
 		},
 		{
 			name:  "non_decode_pods_pass_through",
-			steps: []seatStep{filter("A", "A", []string{"p1", "p2", "prefill"}, "p1", "prefill")},
+			steps: []seatStep{seat("A", "A", "p1"), filter("A", "A", []string{"p1", "p2", "prefill"}, "p1", "prefill")},
 		},
 		{
-			name:  "unknown_decode_pod_is_neither_seat_nor_passed",
-			steps: []seatStep{filter("A", "A", []string{"unknown", "p2"}, "p2")},
+			name:  "unknown_decode_pod_is_not_passed",
+			steps: []seatStep{seat("A", "A", "p1"), filter("A", "A", []string{"unknown", "p1"}, "p1")},
 		},
 	}
 	for _, tt := range tests {
@@ -109,13 +112,22 @@ func TestFilterSeats(t *testing.T) {
 					require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: pods[s.addPod]}))
 				case s.deletePod != "":
 					require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: pods[s.deletePod]}))
+				case s.seatOn != "":
+					_, th := g.findOrCreateThread(newTestRequest(t, g, "seat", s.agent, s.thread, []uint32{1}))
+					p := g.pods[pods[s.seatOn].GetMetadata().ID]
+					th.seat = p
+					p.seatedThreads[th] = struct{}{}
 				default:
+					var tokens []uint32
+					if !s.untracked {
+						tokens = []uint32{1}
+					}
 					in := make([]fwksched.Endpoint, 0, len(s.candidates))
 					for _, name := range s.candidates {
 						in = append(in, candidate[name])
 					}
-					var got []string
-					for _, ep := range g.Filter(t.Context(), newTestRequest("r", s.agent, s.thread), in) {
+					got := make([]string, 0, len(s.want))
+					for _, ep := range g.Filter(t.Context(), newTestRequest(t, g, "r", s.agent, s.thread, tokens), in) {
 						got = append(got, ep.GetMetadata().ID.Name)
 					}
 					require.Equal(t, s.want, got, "step %d", i)
@@ -123,19 +135,6 @@ func TestFilterSeats(t *testing.T) {
 			}
 		})
 	}
-}
-
-// placeStep deletes deletePod when it is set. Otherwise it schedules a request
-// of agent/thread with the given prompt tokens: Filter over the candidates,
-// expecting want, then PreRequest to sentTo when it is set.
-type placeStep struct {
-	deletePod  string
-	agent      string
-	thread     string
-	tokens     []uint32
-	candidates []string
-	want       string
-	sentTo     string
 }
 
 func tokenRange(from, to uint32) []uint32 {
@@ -146,91 +145,117 @@ func tokenRange(from, to uint32) []uint32 {
 	return tokens
 }
 
-// TestPlacement runs with 4-token blocks and a 400-token CPU tier: 100 blocks,
-// of which 95 are the seat budget.
+// seatedTokens is a thread seated on a pod: its last prompt and its growth.
+type seatedTokens struct {
+	tokens             []uint32
+	lastResponseTokens int
+}
+
+// TestPlacement runs with 4-token blocks and a 400-token CPU tier: 100 blocks
+// per pod, of which 95 are the seat budget.
 func TestPlacement(t *testing.T) {
-	both := []string{"p1", "p2"}
-	a, aSub, b := tokenRange(1, 16), tokenRange(1, 24), tokenRange(101, 180)
+	full := seatedTokens{tokens: tokenRange(201, 560)} // 90 blocks
 	tests := []struct {
-		name     string
-		steps    []placeStep
-		wantUsed map[string]int
+		name           string
+		cached         map[string][]uint32
+		seated         map[string][]seatedTokens
+		tokens         []uint32
+		evenOverBudget bool
+		want           string
 	}{
 		{
-			name: "warm_pod_wins_over_free_space",
-			steps: []placeStep{
-				{agent: "A", thread: "A", tokens: a, candidates: []string{"p1"}, want: "p1", sentTo: "p1"},
-				{agent: "B", thread: "B", tokens: b, candidates: []string{"p1"}, want: "p1", sentTo: "p1"},
-				{agent: "A", thread: "A-sub1", tokens: aSub, candidates: both, want: "p1"},
-			},
-			wantUsed: map[string]int{"p1": 24, "p2": 0},
+			name:   "warm_pod_wins_over_free_space",
+			cached: map[string][]uint32{"p1": tokenRange(1, 16)},
+			seated: map[string][]seatedTokens{"p1": {{tokens: tokenRange(201, 280)}}},
+			tokens: tokenRange(1, 24),
+			want:   "p1",
 		},
 		{
-			name: "cold_thread_goes_to_more_free_space",
-			steps: []placeStep{
-				{agent: "A", thread: "A", tokens: a, candidates: both, want: "p1", sentTo: "p1"},
-				{agent: "B", thread: "B", tokens: tokenRange(101, 116), candidates: both, want: "p2"},
-			},
-			wantUsed: map[string]int{"p1": 4, "p2": 0},
+			name:   "cold_thread_goes_to_more_free_space",
+			seated: map[string][]seatedTokens{"p1": {{tokens: tokenRange(201, 280)}}},
+			tokens: tokenRange(1, 16),
+			want:   "p2",
 		},
 		{
-			name:     "tie_goes_to_the_lowest_pod_id",
-			steps:    []placeStep{{agent: "A", thread: "A", tokens: a, candidates: []string{"p2", "p1"}, want: "p1"}},
-			wantUsed: map[string]int{"p1": 0, "p2": 0},
+			name:   "tie_goes_to_the_lowest_pod_id",
+			tokens: tokenRange(1, 16),
+			want:   "p1",
 		},
 		{
-			name: "shared_blocks_count_once_on_the_seat",
-			steps: []placeStep{
-				{agent: "A", thread: "A", tokens: a, candidates: both, want: "p1", sentTo: "p1"},
-				{agent: "A", thread: "A-sub1", tokens: aSub, candidates: both, want: "p1", sentTo: "p1"},
-			},
-			wantUsed: map[string]int{"p1": 6, "p2": 0},
+			name:   "warm_pod_without_room_loses_to_a_pod_with_room",
+			cached: map[string][]uint32{"p1": tokenRange(1, 16)},
+			seated: map[string][]seatedTokens{"p1": {full}},
+			tokens: tokenRange(1, 40),
+			want:   "p2",
 		},
 		{
-			name: "thread_of_a_deleted_pod_is_counted_on_its_new_seat",
-			steps: []placeStep{
-				{agent: "A", thread: "A", tokens: a, candidates: both, want: "p1", sentTo: "p1"},
-				{deletePod: "p1"},
-				{agent: "A", thread: "A", tokens: a, candidates: []string{"p2"}, want: "p2", sentTo: "p2"},
+			name:   "thread_that_fits_nowhere_stays_unseated",
+			seated: map[string][]seatedTokens{"p1": {full}, "p2": {{tokens: tokenRange(601, 960)}}},
+			tokens: tokenRange(1, 40),
+		},
+		{
+			name:           "even_over_budget_takes_the_best_pod",
+			seated:         map[string][]seatedTokens{"p1": {full}, "p2": {{tokens: tokenRange(601, 960)}}},
+			tokens:         tokenRange(1, 40),
+			evenOverBudget: true,
+			want:           "p1",
+		},
+		{
+			name:   "empty_pod_takes_an_oversized_thread",
+			seated: map[string][]seatedTokens{"p1": {{tokens: tokenRange(201, 216)}}},
+			tokens: tokenRange(1, 800),
+			want:   "p2",
+		},
+		{
+			name: "growth_of_seated_threads_counts",
+			seated: map[string][]seatedTokens{
+				"p1": {{tokens: tokenRange(201, 520), lastResponseTokens: 40}},
+				"p2": {{tokens: tokenRange(601, 920)}},
 			},
-			wantUsed: map[string]int{"p2": 4},
+			tokens: tokenRange(1, 24),
+			want:   "p2",
+		},
+		{
+			name:   "blocks_shared_with_a_seated_thread_count_once",
+			seated: map[string][]seatedTokens{"p1": {{tokens: tokenRange(1, 360)}}, "p2": {{tokens: tokenRange(601, 960)}}},
+			tokens: tokenRange(1, 368),
+			want:   "p1",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400}`)
-			pods := map[string]*fwkdl.ModelServer{}
-			candidate := map[string]fwksched.Endpoint{}
-			for _, name := range both {
-				pods[name] = newTestEndpoint(name, bylabel.RoleDecode, nil)
-				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: pods[name]}))
-				candidate[name] = fwksched.NewEndpoint(pods[name].GetMetadata(), nil, nil)
+			blocksOf := func(tokens []uint32) promptBlocks {
+				b, ok := fwksched.ReadRequestAttribute[promptBlocks](newTestRequest(t, g, "b", "", "", tokens), promptBlocksKey)
+				require.True(t, ok)
+				return b
 			}
-			for i, s := range tt.steps {
-				if s.deletePod != "" {
-					require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: pods[s.deletePod]}))
-					continue
-				}
-				request := newTestRequest(fmt.Sprintf("r%d", i), s.agent, s.thread)
-				request.Body = &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
-					Prompts: []fwkrequest.PromptTokens{{TokenIDs: s.tokens}},
-				}}
-				in := make([]fwksched.Endpoint, 0, len(s.candidates))
-				for _, name := range s.candidates {
-					in = append(in, candidate[name])
-				}
-				got := g.Filter(t.Context(), request, in)
-				require.Len(t, got, 1, "step %d", i)
-				require.Equal(t, s.want, got[0].GetMetadata().ID.Name, "step %d", i)
-				if s.sentTo != "" {
-					require.NoError(t, g.PreRequest(t.Context(), request, sentToPod(s.sentTo)))
+			pods := map[string]*pod{}
+			for _, name := range []string{"p1", "p2"} {
+				ep := newTestEndpoint(name, bylabel.RoleDecode, nil)
+				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+				pods[name] = g.pods[ep.GetMetadata().ID]
+				g.resizeCacheToCPUTier(pods[name])
+			}
+			for name, tokens := range tt.cached {
+				addPromptsToCache(pods[name].cache, blocksOf(tokens).prompts)
+			}
+			for name, threads := range tt.seated {
+				p := pods[name]
+				for _, st := range threads {
+					th := &thread{seat: p, lastResponseTokens: st.lastResponseTokens, blocksOnSeat: blocksOf(st.tokens).prompts}
+					p.seatedThreads[th] = struct{}{}
+					p.seatedSpace.replaceThreadBlocks(nil, th.blocksOnSeat)
 				}
 			}
-			used := map[string]int{}
-			for id, p := range g.pods {
-				used[id.Name] = p.seatedSpace.numBlocksUsedBySeatedThreads()
+			th := &thread{}
+			seated := g.seatOnBestPod(th, blocksOf(tt.tokens), tt.evenOverBudget)
+			got := ""
+			if th.seat != nil {
+				got = th.seat.endpoint.GetMetadata().ID.Name
 			}
-			require.Equal(t, tt.wantUsed, used)
+			require.Equal(t, tt.want, got)
+			require.Equal(t, tt.want != "", seated)
 		})
 	}
 }

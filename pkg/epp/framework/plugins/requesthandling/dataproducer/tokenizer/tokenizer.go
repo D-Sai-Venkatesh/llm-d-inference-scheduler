@@ -497,7 +497,7 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 
 // Produce derives the request's TokenizedRequest via the configured backend and
 // stores it on the body. Skips when one is already present or the request
-// carries prompt token IDs of its own (see clientPromptTokenIDs); errors
+// carries prompt token IDs of its own (see ClientPromptTokenIDs); errors
 // propagate to the Director, which logs and continues.
 //
 // The tokenize span opens below the skip paths, so it is emitted only when the
@@ -517,7 +517,7 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		}
 		return nil
 	}
-	arrays, ignored := clientPromptTokenIDs(request.Body)
+	arrays, ignored := ClientPromptTokenIDs(request.Body)
 	if arrays != nil {
 		tp := fwkrequest.NewTokenizedRequest(arrays)
 		tp.CacheSalt = CacheSaltFromBody(request.Body)

@@ -24,14 +24,14 @@ import (
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
 
-// clientPromptTokenIDs returns the prompt token IDs a request already carries:
+// ClientPromptTokenIDs returns the prompt token IDs a request already carries:
 // a token-array completions prompt, a token-array embeddings input, or
 // kv_transfer_params.prompt_token_ids on a text-only chat-path request (see
 // chatPathTextOnly). Returns nil otherwise, when truncate_prompt_tokens is set
 // on completions or embeddings, or when echo is set, since vLLM then transforms
 // or renders the input instead of using the raw IDs. When the request carries
 // IDs that are not used, ignored names the reason.
-func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32, ignored string) {
+func ClientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32, ignored string) {
 	if body.Completions != nil {
 		// The completions path reads the prompt; it does not read
 		// kv_transfer_params.prompt_token_ids, so a text prompt must be rendered.

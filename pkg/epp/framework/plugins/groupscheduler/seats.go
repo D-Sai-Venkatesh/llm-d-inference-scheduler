@@ -18,7 +18,6 @@ package groupscheduler
 
 import (
 	"context"
-	"math"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -27,24 +26,22 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
 
-// Filter sends a request to its thread's seat, seating the thread first if it
-// has none. Candidates that are not decode pods pass through. A request whose
-// seat is not among the candidates keeps every candidate.
+// Filter sends a request to its thread's seat, which Pick chose. Candidates
+// that are not decode pods pass through. A request the group does not track,
+// one without a seat, and one whose seat is not among the candidates keep
+// every candidate.
 func (g *GroupScheduler) Filter(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	if request == nil {
 		return endpoints
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	t := g.findOrCreateThread(request)
-	if t == nil {
+	if _, tracked := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey); !tracked {
 		return endpoints
 	}
-	if t.seat == nil {
-		g.seatOnBestPod(ctx, t, request, endpoints)
-		if t.seat == nil {
-			return endpoints
-		}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, t := g.findOrCreateThread(request)
+	if t == nil || t.seat == nil {
+		return endpoints
 	}
 	out := make([]fwksched.Endpoint, 0, len(endpoints))
 	seatFound := false
@@ -66,43 +63,94 @@ func (g *GroupScheduler) Filter(ctx context.Context, request *fwksched.Inference
 	return out
 }
 
-// seatOnBestPod seats t on the candidate decode pod where the request has the
-// fewest uncached tokens, then the one with the most CPU tier space left after
-// seating it, then the lowest pod id. Candidates the scheduler does not know
-// from endpoint events are skipped.
-func (g *GroupScheduler) seatOnBestPod(ctx context.Context, t *thread, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) {
-	prompts, promptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, g.cfg.BlockSizeTokens, math.MaxInt)
+// podChoice is a pod considered for a thread's seat.
+type podChoice struct {
+	pod *pod
+	id  string
+	// uncachedTokens is how many of the thread's prompt tokens the pod's cache
+	// does not hold.
+	uncachedTokens int
+	// freeBlocksAfterSeating is the pod's seat budget left once the thread is
+	// seated, negative when the thread does not fit.
+	freeBlocksAfterSeating int
+}
+
+// betterThan orders seats: the fewest uncached tokens, then the most free
+// space after seating, then the lowest pod id.
+func (c podChoice) betterThan(o podChoice) bool {
+	switch {
+	case o.pod == nil:
+		return true
+	case c.uncachedTokens != o.uncachedTokens:
+		return c.uncachedTokens < o.uncachedTokens
+	case c.freeBlocksAfterSeating != o.freeBlocksAfterSeating:
+		return c.freeBlocksAfterSeating > o.freeBlocksAfterSeating
+	default:
+		return c.id < o.id
+	}
+}
+
+// seatOnBestPod seats t on the best pod, by betterThan, among those where it
+// fits. A thread fits on a pod when its blocks, those of the seated threads,
+// and their growth stay within the pod's seat budget; a pod with no seated
+// thread takes any thread, so that no pod stays idle. With evenOverBudget a
+// thread that fits nowhere is seated on the best pod anyway; otherwise it stays
+// unseated. It reports whether t is seated. The caller holds g.mu.
+func (g *GroupScheduler) seatOnBestPod(t *thread, blocks promptBlocks, evenOverBudget bool) bool {
 	total := 0
-	for _, n := range promptTokens {
+	for _, n := range blocks.promptTokens {
 		total += n
 	}
-	var best *pod
-	bestUncached, bestFree, bestID := 0, 0, ""
-	for _, ep := range endpoints {
-		md := ep.GetMetadata()
-		if md == nil {
-			continue
-		}
-		p := g.pods[md.ID]
-		if p == nil {
-			continue
-		}
+	var bestFit, best podChoice
+	for id, p := range g.pods {
 		g.resizeCacheToCPUTier(p)
-		uncached := total - numCachedPrefixTokens(p.cache, prompts, promptTokens, g.cfg.BlockSizeTokens)
 		space := &p.seatedSpace
-		free := g.maxBlocksForSeatedThreads(p) - space.numBlocksUsedBySeatedThreads() - space.numBlocksNotUsedBySeatedThreads(prompts)
-		id := md.ID.String()
-		better := best == nil || uncached < bestUncached ||
-			uncached == bestUncached && free > bestFree ||
-			uncached == bestUncached && free == bestFree && id < bestID
-		if better {
-			best, bestUncached, bestFree, bestID = p, uncached, free, id
+		c := podChoice{
+			pod:            p,
+			id:             id.String(),
+			uncachedTokens: total - numCachedPrefixTokens(p.cache, blocks.prompts, blocks.promptTokens, g.cfg.BlockSizeTokens),
+			freeBlocksAfterSeating: g.maxBlocksForSeatedThreads(p) - space.numBlocksUsedBySeatedThreads() -
+				g.numGrowthBlocks(p) - space.numBlocksNotUsedBySeatedThreads(blocks.prompts),
+		}
+		if c.betterThan(best) {
+			best = c
+		}
+		if (c.freeBlocksAfterSeating >= 0 || len(p.seatedThreads) == 0) && c.betterThan(bestFit) {
+			bestFit = c
 		}
 	}
-	if best != nil {
-		t.seat = best
-		best.seatedThreads[t] = struct{}{}
+	if bestFit.pod == nil && evenOverBudget {
+		bestFit = best
 	}
+	if bestFit.pod == nil {
+		return false
+	}
+	t.seat = bestFit.pod
+	bestFit.pod.seatedThreads[t] = struct{}{}
+	return true
+}
+
+// numGrowthBlocks is the space, in blocks, by which the next prompts of the
+// pod's seated threads are expected to grow: each one's last response.
+func (g *GroupScheduler) numGrowthBlocks(p *pod) int {
+	n := 0
+	for t := range p.seatedThreads {
+		n += (t.lastResponseTokens + g.cfg.BlockSizeTokens - 1) / g.cfg.BlockSizeTokens
+	}
+	return n
+}
+
+// chargeSeat counts a dispatched request's prompt blocks on its thread's seat,
+// in place of the thread's previous ones, and clears the thread's growth,
+// which the new prompt includes. Charging at dispatch lets the next Pick see
+// the space taken.
+func (g *GroupScheduler) chargeSeat(t *thread, blocks promptBlocks) {
+	t.lastResponseTokens = 0
+	if t.seat == nil {
+		return
+	}
+	t.seat.seatedSpace.replaceThreadBlocks(t.blocksOnSeat, blocks.prompts)
+	t.blocksOnSeat = blocks.prompts
 }
 
 // seatedSpace is the group's own count of the CPU tier space it promises the

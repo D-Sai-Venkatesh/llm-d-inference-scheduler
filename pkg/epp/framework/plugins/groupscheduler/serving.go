@@ -86,37 +86,65 @@ func (g *GroupScheduler) fitsOnGPU(p *pod, prompts [][]prefixhash.BlockHash) boo
 	return space.numBlocksUsed()+space.numBlocksNotUsed(prompts) <= g.maxBlocksForRunningRequests(p)
 }
 
-// startRunning records a dispatched request as running on its thread's seat.
-// Its blocks count in the seat's CPU tier space, in place of the thread's last
-// ones, and in the pod's GPU space, and it counts toward the pod's and the
-// session's running requests. The caller holds g.mu.
+// startRunning records a dispatched request as running, counted toward its
+// session's and thread's running requests. A probe or decode call counts in
+// the GPU space of its thread's seat, and in the seat's CPU tier space in place
+// of the thread's last blocks; the decode call of a turn that holds GPU space
+// takes that space over instead. A prefill call takes no space: it runs on a
+// prefill pod, and its turn holds the space its decode will use. The caller
+// holds g.mu.
 func (g *GroupScheduler) startRunning(h *queueHead) {
-	g.numDispatches++
-	h.session.lastDispatchNumber = g.numDispatches
+	now := g.now()
 	h.session.numRunningRequests++
 	if h.thread.numWaitingRequests > 0 {
 		h.thread.numWaitingRequests--
 	}
 	h.thread.numRunningRequests++
-	h.thread.lastActivityAt = g.now()
-	g.chargeSeat(h.thread, h.blocks)
-	r := &runningRequest{session: h.session, thread: h.thread, prompts: h.blocks.prompts, dispatchedAt: g.now()}
-	r.runOn(h.thread.seat)
+	h.thread.lastActivityAt = now
+	r := &runningRequest{session: h.session, thread: h.thread, kind: h.kind, turnKey: h.turnKey, prompts: h.blocks.prompts, dispatchedAt: now}
 	g.runningRequests[h.requestID] = r
+	if h.kind == prefillCall {
+		return
+	}
+	g.numDispatches++
+	h.session.lastDispatchNumber = g.numDispatches
+	g.chargeSeat(h.thread, h.blocks)
+	if held := g.heldTurns[h.turnKey]; held != nil && h.ofHeldTurn {
+		delete(g.heldTurns, h.turnKey)
+		r.pod, r.prompts = held.space.pod, held.space.prompts
+		return
+	}
+	r.runOn(h.thread.seat)
 }
 
 // endRunning releases a running request's GPU space and counts, and returns
 // it, or nil when the request is not running. The caller holds g.mu.
 func (g *GroupScheduler) endRunning(requestID string) *runningRequest {
+	r := g.stopRunning(requestID)
+	if r != nil {
+		r.runOn(nil)
+	}
+	return r
+}
+
+// stopRunning removes a running request and its counts, leaving its GPU space
+// where it is, and returns it, or nil when the request is not running. A
+// prefill call that ends leaves its turn with one call fewer in flight. The
+// caller holds g.mu.
+func (g *GroupScheduler) stopRunning(requestID string) *runningRequest {
 	r := g.runningRequests[requestID]
 	if r == nil {
 		return nil
 	}
+	now := g.now()
 	delete(g.runningRequests, requestID)
-	r.runOn(nil)
 	r.session.numRunningRequests--
 	r.thread.numRunningRequests--
-	r.thread.lastActivityAt = g.now()
+	r.thread.lastActivityAt = now
+	if h := g.heldTurns[r.turnKey]; h != nil && r.kind == prefillCall {
+		h.numCallsInFlight--
+		h.lastActivityAt = now
+	}
 	return r
 }
 

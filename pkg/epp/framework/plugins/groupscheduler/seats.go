@@ -25,41 +25,66 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
-// Filter sends a request to its thread's seat, which Pick chose. Candidates
-// that are not decode pods pass through. A request the group does not track,
-// one without a seat, and one whose seat is not among the candidates keep
-// every candidate.
+// Filter sends a request to the pod its GPU space counts on: its thread's
+// seat, which Pick chose, or the pod its turn held space on. Candidates that
+// are not decode pods pass through. A request the group does not track, a
+// prefill call, one without a pod, and one whose pod is not among the
+// candidates keep every candidate. The filter runs in every scheduling
+// profile, so a profile with no decode pod among its candidates is no sign of
+// a problem.
 func (g *GroupScheduler) Filter(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	if request == nil {
 		return endpoints
 	}
-	if _, tracked := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey); !tracked {
+	if _, tracked := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey); !tracked {
 		return endpoints
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	_, t := g.findOrCreateThread(request)
-	if t == nil || t.seat == nil {
+	target := g.podOf(request)
+	if target == nil {
 		return endpoints
 	}
 	out := make([]fwksched.Endpoint, 0, len(endpoints))
-	seatFound := false
+	targetFound, decodePodFound := false, false
 	for _, ep := range endpoints {
 		md := ep.GetMetadata()
 		switch {
 		case md == nil || !isDecodePod(md):
 			out = append(out, ep)
-		case g.pods[md.ID] == t.seat:
+		case g.pods[md.ID] == target:
 			out = append(out, ep)
-			seatFound = true
+			targetFound = true
+		default:
+			decodePodFound = true
 		}
 	}
-	if !seatFound {
-		log.FromContext(ctx).V(logutil.DEFAULT).Info("Seat pod is not a candidate, keeping every candidate",
-			"seat", t.seat.endpoint.GetMetadata().ID)
+	if !targetFound {
+		if decodePodFound {
+			log.FromContext(ctx).V(logutil.DEFAULT).Info("Seat pod is not a candidate, keeping every candidate",
+				"seat", target.endpoint.GetMetadata().ID)
+		}
 		return endpoints
 	}
 	return out
+}
+
+// podOf returns the pod the request's GPU space counts on, its thread's seat
+// before it is dispatched, or nil for a prefill call or a request without
+// either. The caller holds g.mu.
+func (g *GroupScheduler) podOf(request *fwksched.InferenceRequest) *pod {
+	if r := g.runningRequests[request.RequestID]; r != nil {
+		if r.kind == prefillCall {
+			return nil
+		}
+		if r.pod != nil {
+			return r.pod
+		}
+	}
+	if _, t := g.findOrCreateThread(request); t != nil {
+		return t.seat
+	}
+	return nil
 }
 
 // podChoice is a pod considered for a thread's seat.

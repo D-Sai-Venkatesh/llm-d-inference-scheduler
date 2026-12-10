@@ -85,6 +85,22 @@ func TestMetrics(t *testing.T) {
 			wantCounters: map[string]float64{"admissions": 1, "reaped": 1},
 		},
 		{
+			name: "expired_hold_is_counted",
+			steps: []trafficStep{
+				pick(0, "A1", queuedRequest{id: "A1", agent: "A", thread: "A", tokens: tokenRange(1, 16), call: probeCall}),
+				{at: 0, sent: "A1", sentTo: "p1"}, {at: 0, abandoned: "A1"}, pick(20, ""),
+			},
+			wantCounters: map[string]float64{"admissions": 1, "expired_holds": 1},
+		},
+		{
+			name: "encode_call_and_prefill_call_without_held_turn_are_not_counted_untracked",
+			steps: []trafficStep{
+				{at: 0, arrives: &queuedRequest{id: "E1", agent: "E", call: encodeCall}},
+				{at: 0, arrives: &queuedRequest{id: "P1", agent: "P", call: prefillCall}},
+			},
+			wantCounters: map[string]float64{},
+		},
+		{
 			name: "gauges_report_the_pods_and_the_sessions",
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 16), 0)), {at: 1, ended: "A1"},
@@ -112,10 +128,11 @@ func TestMetrics(t *testing.T) {
 
 			m := g.metrics
 			counters := map[string]float64{
-				"admissions": testutil.ToFloat64(m.admissions),
-				"untracked":  testutil.ToFloat64(m.untrackedRequests),
-				"reaped":     testutil.ToFloat64(m.reapedRequests),
-				"off_seat":   testutil.ToFloat64(m.offSeatRequests),
+				"admissions":    testutil.ToFloat64(m.admissions),
+				"untracked":     testutil.ToFloat64(m.untrackedRequests),
+				"reaped":        testutil.ToFloat64(m.reapedRequests),
+				"off_seat":      testutil.ToFloat64(m.offSeatRequests),
+				"expired_holds": testutil.ToFloat64(m.expiredHolds),
 			}
 			for _, victim := range []string{victimIdleThread, victimQuantumDone} {
 				for _, trigger := range []string{triggerWaiting, triggerOverBudget} {

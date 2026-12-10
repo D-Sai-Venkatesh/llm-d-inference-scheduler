@@ -22,6 +22,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -29,10 +30,23 @@ import (
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 )
 
-// promptBlocksKey is the request attribute holding the request's prompt
-// blocks. They are computed before flow control, which admits requests before
-// the token producer runs.
-var promptBlocksKey = fwkplugin.NewDataKey("prompt-blocks", PluginType)
+// trackedCallKey is the request attribute holding what RequestHeader learns
+// about a request the group tracks. It is learned before flow control, which
+// admits requests before the token producer runs.
+var trackedCallKey = fwkplugin.NewDataKey("tracked-call", PluginType)
+
+// trackedCall is a request the group tracks: a call of a turn whose prompt
+// blocks are known.
+type trackedCall struct {
+	blocks promptBlocks
+	kind   callKind
+	// turnKey is the request's x-request-id header, which a coordinator sends
+	// unchanged on every call of a turn.
+	turnKey string
+	// ofHeldTurn is set on a call that arrived while its turn held GPU space: it
+	// goes at once, and its blocks are those of the turn's probe.
+	ofHeldTurn bool
+}
 
 // promptBlocks is a request's prompts as blocks of blockSizeTokens tokens,
 // with each prompt's length in tokens.
@@ -41,17 +55,35 @@ type promptBlocks struct {
 	promptTokens []int
 }
 
-// Produces declares the prompt blocks RequestHeader puts on the request for
-// Pick, Filter and PreRequest to read back.
+// Produces declares the tracked call RequestHeader puts on the request for
+// Pick, Filter, PreRequest and the queue order to read back.
 func (g *GroupScheduler) Produces() map[fwkplugin.DataKey]any {
-	return map[fwkplugin.DataKey]any{promptBlocksKey: promptBlocks{}}
+	return map[fwkplugin.DataKey]any{trackedCallKey: trackedCall{}}
 }
 
-// RequestHeader computes the request's prompt blocks once, from the token ids
-// it carries, and counts the request as waiting on its thread. A request that
-// carries none gets no blocks, and the group does not track it.
+// RequestHeader learns what the request is and counts it as waiting on its
+// thread. A prefill or decode call that arrives while its turn holds GPU space
+// joins the turn. Any other prefill call, and every encode call, uses no space
+// on a decode pod and goes untracked. Any other request is tracked by the
+// blocks of the prompt token ids it carries; one that carries none goes
+// untracked.
 func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.InferenceRequest) error {
 	if request == nil {
+		return nil
+	}
+	call := trackedCall{kind: callKindOf(request.Headers), turnKey: request.Headers[reqcommon.RequestIDHeaderKey]}
+	if call.kind == encodeCall {
+		return nil
+	}
+	if g.joinHeldTurn(request, call) {
+		return nil
+	}
+	if call.kind == prefillCall {
+		g.warnPrefillWithoutHeldTurn.Do(func() {
+			log.FromContext(ctx).Info("A prefill call arrived while its turn held no GPU space, so it goes untracked: " +
+				"its probe carried no prompt token ids, or the coordinator runs P/D without conditional-decode, " +
+				"which the group scheduler requires")
+		})
 		return nil
 	}
 	tokens := carriedPromptTokens(request.Body)
@@ -68,15 +100,42 @@ func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.In
 		TargetModel: request.TargetModel,
 		Body:        &fwkrequest.InferenceRequestBody{TokenizedRequest: tokens},
 	}
-	prompts, promptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, tokenized, g.cfg.BlockSizeTokens, math.MaxInt)
-	request.PutAttribute(promptBlocksKey, promptBlocks{prompts: prompts, promptTokens: promptTokens})
+	call.blocks.prompts, call.blocks.promptTokens = prefixhash.GetBlockHashesWithPromptTokens(ctx, tokenized, g.cfg.BlockSizeTokens, math.MaxInt)
+	request.PutAttribute(trackedCallKey, call)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.countArrival(request)
+	return nil
+}
+
+// joinHeldTurn tracks a prefill or decode call that arrives while its turn
+// holds GPU space, with the blocks of the turn's probe, and reports whether it
+// did.
+func (g *GroupScheduler) joinHeldTurn(request *fwksched.InferenceRequest, call trackedCall) bool {
+	if (call.kind != prefillCall && call.kind != decodeCall) || call.turnKey == "" {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := g.heldTurns[call.turnKey]
+	if h == nil {
+		return false
+	}
+	h.numCallsInFlight++
+	h.lastActivityAt = g.now()
+	call.blocks.prompts, call.ofHeldTurn = h.space.prompts, true
+	request.PutAttribute(trackedCallKey, call)
+	g.countArrival(request)
+	return true
+}
+
+// countArrival counts a tracked request as waiting on its thread. The caller
+// holds g.mu.
+func (g *GroupScheduler) countArrival(request *fwksched.InferenceRequest) {
 	if _, t := g.findOrCreateThread(request); t != nil {
 		t.numWaitingRequests++
 		t.lastActivityAt = g.now()
 	}
-	return nil
 }
 
 // carriedPromptTokens returns the prompt token ids a request carries, as the

@@ -1,7 +1,7 @@
 # Group Scheduler
 
 **Type:** `group-scheduler` (Alpha: the EPP needs `--allow-experimental-plugins`)
-**Interfaces:** `flowcontrol.FairnessPolicy`, `flowcontrol.SaturationDetector`, `scheduling.Filter`,
+**Interfaces:** `flowcontrol.FairnessPolicy`, `flowcontrol.OrderingPolicy`, `flowcontrol.SaturationDetector`, `scheduling.Filter`,
 `requesthandling.RequestHeaderProcessor`, `requesthandling.PreRequest`,
 `requesthandling.ResponseBodyProcessor`, `requesthandling.RequestAbandoned`
 
@@ -43,19 +43,31 @@ seat back only when a waiting session needs the room.
 - **Cleanup.** A request counted as running for `runningRequestTimeoutSeconds` is taken as lost and
   stops counting. A session or thread with no seat, nothing waiting and nothing running is
   forgotten `forgetAfterSeconds` after its last activity.
+- **Disaggregated prefill and decode.** With the coordinator's `conditional-decode` step, a turn's
+  first call is a probe: a decode call the P/D decider may refuse with a 412 when the seat caches
+  too little of the prompt. The turn waits once, at its probe, which takes GPU space on the seat
+  when it goes. A refused probe keeps that space for its turn; the turn's prefill call then goes at
+  once to a prefill pod, taking no space, and its decode call goes at once to the pod holding the
+  space and takes it over, so it pulls the prefilled KV within the lease the prefill pod keeps it
+  for. A turn holding space with no call in flight for `idleSeconds` gives it back. Only a served
+  probe or decode call counts toward the quantum and sets the thread's growth. Encode calls, and
+  prefill calls of a turn that holds no space, pass through untracked. Seats live on decode pods
+  only; prefill and encode pods are chosen by their own profiles.
 
-The plugin plays three roles on one state, so their answers cannot disagree. As the fairness
-policy, its `Pick` decides which session's request flow control dispatches next. As the saturation
-detector, it reports the pool as never saturated, since `Pick` itself holds requests back. As a
-filter, it sends each request to its thread's seat. It reads each request's prompt token ids in
-`RequestHeader`, before flow control, and hashes them into blocks once.
+The plugin plays four roles on one state, so their answers cannot disagree. As the fairness
+policy, its `Pick` decides which session's request flow control dispatches next. As the ordering
+policy, it puts the calls of a turn that holds GPU space first in their session's queue, and orders
+the rest first come, first served. As the saturation detector, it reports the pool as never
+saturated, since `Pick` itself holds requests back. As a filter, it sends each request to its
+thread's seat. It reads each request's prompt token ids in `RequestHeader`, before flow control,
+and hashes them into blocks once.
 
 ## Requirements
 
-- **Flow control** with this plugin as the fairness policy and the saturation detector, and a
-  request time-to-live of `0s`: with the default of 60 s, a request that waits longer for a seat
-  fails.
-- **The plugin as a filter** in the scheduling profile of the decode pods.
+- **Flow control** with this plugin as the fairness policy, the ordering policy and the saturation
+  detector, and a request time-to-live of `0s`: with the default of 60 s, a request that waits
+  longer for a seat fails. As the saturation detector, the EPP also adds it as a filter to every
+  scheduling profile, so listing it in a profile is optional.
 - **The `agent-identity` plugin.** Configuration loading fails without it.
 - **Prompt token ids on every request, before flow control.** The EPP tokenizes after flow control,
   so the plugin reads the ids the request carries: `kv_transfer_params.prompt_token_ids` on chat
@@ -63,13 +75,19 @@ filter, it sends each request to its thread's seat. It reads each request's prom
   `token_ids` of a generate request (HTTP or `vllm.Inference` gRPC). With the coordinator:
   - a `render` step;
   - for chat completions, Responses and Messages, `forward_prompt_token_ids: true` on the
-    `conditional-decode` and `decode` steps;
+    `conditional-decode` step, or on the `decode` step without disaggregation; the prefill and
+    decode calls after a refused probe use the probe's blocks;
   - an EPP that trusts the coordinator, with `requestHandler.trustedCallerAuth` or
     `requestHandler.bodyFieldsSanitizationPolicy: trustCaller`; otherwise the EPP drops the ids.
 - **Usage on streamed responses**, for growth: `requestHandler.requestStreamUsage: true`, or vLLM's
   `--enable-force-include-usage`.
 - **Timeouts above the longest wait for a seat**: the coordinator's `gateway.timeout` and the
-  gateway's route timeout.
+  gateway's route timeout. With disaggregation the probe carries the wait, and a probe that times
+  out fails its turn.
+- **With disaggregated prefill and decode:** the coordinator's `conditional-decode` step, and a
+  `prefix-based-pd-decider` whose prefix producer covers the decode pods' CPU tier (the
+  `approx-prefix-cache-producer` with `autoTune: true` and the default `capacityTiers`), so that a
+  thread whose context sits in the tier is not sent to prefill.
 
 ## Configuration
 
@@ -94,6 +112,7 @@ flowControl:
     pluginRef: group-scheduler
   defaultPriorityBand:
     fairnessPolicyRef: group-scheduler
+    orderingPolicyRef: group-scheduler
 requestHandler:
   requestStreamUsage: true
   trustedCallerAuth:
@@ -111,7 +130,7 @@ requestHandler:
 | `maxInFlightRequestsPerSession` | `64` | Requests of one session that may run at once. |
 | `servingOrder` | `leastRecentlyServed` | The order a pod serves its waiting requests in: `leastRecentlyServed`, the session served longest ago first, or `fcfs`, the request that arrived first. |
 | `quantum` | `8` | Completed requests, counted from its seating, after which a session may give its seats to a waiting one. |
-| `idleSeconds` | `20` | How long a thread with nothing waiting or running keeps its seat before the seat may be given to another. |
+| `idleSeconds` | `20` | How long a thread with nothing waiting or running keeps its seat before the seat may be given to another, and how long a turn whose probe was refused holds its GPU space with no call in flight. |
 | `forgetAfterSeconds` | `3600` | How long a session or thread with no seat and nothing waiting or running is remembered. |
 | `runningRequestTimeoutSeconds` | `9300` | How long a request may count as running before it is taken as lost. |
 | `cleanupIntervalSeconds` | `60` | How often lost requests and inactive sessions are looked for. |
@@ -124,10 +143,10 @@ Metrics carry the `plugin` label, the plugin's instance name; the per-pod gauges
 |---|---|---|---|
 | `llm_d_epp_group_scheduler_seated_blocks` | Gauge | `pod` | CPU tier blocks promised to the seated threads. |
 | `llm_d_epp_group_scheduler_seat_budget_blocks` | Gauge | `pod` | CPU tier blocks the seated threads may take. |
-| `llm_d_epp_group_scheduler_running_blocks` | Gauge | `pod` | GPU blocks of the running requests. |
+| `llm_d_epp_group_scheduler_running_blocks` | Gauge | `pod` | GPU blocks of the running requests and of the turns holding space. |
 | `llm_d_epp_group_scheduler_running_budget_blocks` | Gauge | `pod` | GPU blocks the running requests may take. |
 | `llm_d_epp_group_scheduler_seated_threads` | Gauge | `pod` | Threads seated on the pod. |
-| `llm_d_epp_group_scheduler_running_requests` | Gauge | `pod` | Requests running on the pod. |
+| `llm_d_epp_group_scheduler_running_requests` | Gauge | `pod` | Requests running on the pod, and turns holding space there. |
 | `llm_d_epp_group_scheduler_admitted_sessions` | Gauge | | Sessions holding at least one seat. |
 | `llm_d_epp_group_scheduler_waiting_sessions` | Gauge | | Sessions with a request waiting for a seat. |
 | `llm_d_epp_group_scheduler_admissions_total` | Counter | | Sessions seated from the admission queue. |
@@ -135,9 +154,10 @@ Metrics carry the `plugin` label, the plugin's instance name; the per-pod gauges
 | `llm_d_epp_group_scheduler_untracked_requests_total` | Counter | | Requests that carry no prompt token ids. |
 | `llm_d_epp_group_scheduler_reaped_requests_total` | Counter | | Requests taken as lost. It stays at zero unless an end goes unseen. |
 | `llm_d_epp_group_scheduler_off_seat_requests_total` | Counter | | Requests sent to a pod other than their seat, which signals a configuration where another plugin chooses the pod. |
+| `llm_d_epp_group_scheduler_expired_holds_total` | Counter | | Turns whose probe was refused and whose held GPU space was given back after `idleSeconds` with no call in flight: their decode never came. |
 
 Flow control reports how long requests wait in its queue. The plugin logs once when a request
-carries no prompt token ids.
+carries no prompt token ids, and once when a prefill call arrives while its turn holds no space.
 
 ## Limitations
 
@@ -145,7 +165,9 @@ carries no prompt token ids.
   images, `echo` or `return_prompt_text`, since vLLM renders those itself. Such requests, and any
   without ids, pass through: the group neither admits them nor counts them in a pod's spaces.
 - **One EPP replica.** The state is held in memory.
-- **Disaggregated prefill and decode** is not handled: the plugin seats threads on decode pods and
-  counts the decode calls.
+- **Disaggregated prefill and decode needs conditional decode.** Without it, a turn's decode call
+  waits like a first call and may miss the prefill pod's KV lease. Prefill pods are not budgeted:
+  their model servers queue the prefills they get. With the llm-d-router sidecar instead of the
+  coordinator, a turn is one decode call, as without disaggregation.
 - On a generate request with images, the image placeholders are hashed without the images' own
   hashes, so two images of the same size after the same text look alike to the index.

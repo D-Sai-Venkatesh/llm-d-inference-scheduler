@@ -31,13 +31,16 @@ import (
 
 // queuedRequest is the head of one flow-control queue: a request of
 // agent/thread that arrived at second arrived. Without tokens it is not
-// tracked.
+// tracked, unless its turn holds GPU space. It is a call of kind call of the
+// turn whose key is turn, or a turn of its own when turn is empty.
 type queuedRequest struct {
 	id      string
 	agent   string
 	thread  string
 	tokens  []uint32
 	arrived int
+	turn    string
+	call    callKind
 }
 
 // testTraffic drives the scheduler as the EPP does: a request goes through
@@ -71,7 +74,7 @@ func (tr *testTraffic) arrive(h queuedRequest) *fwksched.InferenceRequest {
 	}
 	clock := tr.clock
 	tr.at(h.arrived)
-	r := newTestRequest(tr.t, tr.g, h.id, h.agent, h.thread, h.tokens)
+	r := newTestCall(tr.t, tr.g, h)
 	tr.clock = clock
 	tr.requests[h.id] = r
 	return r

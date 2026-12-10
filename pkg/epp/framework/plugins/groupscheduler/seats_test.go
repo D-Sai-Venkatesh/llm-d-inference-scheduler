@@ -29,7 +29,8 @@ import (
 
 // seatStep adds or deletes a decode pod, seats agent/thread on seatOn, or
 // filters a request of agent/thread over the named candidates and expects the
-// named pods back.
+// named pods back. The filtered request is a dispatched one running on
+// runsOn when set, and a dispatched prefill call with prefill.
 type seatStep struct {
 	addPod     string
 	deletePod  string
@@ -37,6 +38,8 @@ type seatStep struct {
 	agent      string
 	thread     string
 	untracked  bool
+	runsOn     string
+	prefill    bool
 	candidates []string
 	want       []string
 }
@@ -86,6 +89,14 @@ func TestFilterSeats(t *testing.T) {
 			steps: []seatStep{seat("A", "A", "p1"), filter("A", "A", []string{"p1", "p2", "prefill"}, "p1", "prefill")},
 		},
 		{
+			name:  "request_goes_to_the_pod_its_gpu_space_counts_on",
+			steps: []seatStep{seat("A", "A", "p1"), {agent: "A", thread: "A", runsOn: "p2", candidates: both, want: []string{"p2"}}},
+		},
+		{
+			name:  "prefill_call_keeps_every_candidate",
+			steps: []seatStep{seat("A", "A", "p1"), {agent: "A", thread: "A", prefill: true, candidates: both, want: both}},
+		},
+		{
 			name:  "unknown_decode_pod_is_not_passed",
 			steps: []seatStep{seat("A", "A", "p1"), filter("A", "A", []string{"unknown", "p1"}, "p1")},
 		},
@@ -126,10 +137,18 @@ func TestFilterSeats(t *testing.T) {
 					for _, name := range s.candidates {
 						in = append(in, candidate[name])
 					}
+					request := newTestRequest(t, g, "r", s.agent, s.thread, tokens)
+					switch {
+					case s.prefill:
+						g.runningRequests["r"] = &runningRequest{kind: prefillCall}
+					case s.runsOn != "":
+						g.runningRequests["r"] = &runningRequest{pod: g.pods[pods[s.runsOn].GetMetadata().ID]}
+					}
 					got := make([]string, 0, len(s.want))
-					for _, ep := range g.Filter(t.Context(), newTestRequest(t, g, "r", s.agent, s.thread, tokens), in) {
+					for _, ep := range g.Filter(t.Context(), request, in) {
 						got = append(got, ep.GetMetadata().ID.Name)
 					}
+					delete(g.runningRequests, "r")
 					require.Equal(t, s.want, got, "step %d", i)
 				}
 			}
@@ -240,9 +259,9 @@ func TestPlacement(t *testing.T) {
 			}
 			g := newTestScheduler(t, params)
 			blocksOf := func(tokens []uint32) promptBlocks {
-				b, ok := fwksched.ReadRequestAttribute[promptBlocks](newTestRequest(t, g, "b", "", "", tokens), promptBlocksKey)
+				call, ok := fwksched.ReadRequestAttribute[trackedCall](newTestRequest(t, g, "b", "", "", tokens), trackedCallKey)
 				require.True(t, ok)
-				return b
+				return call.blocks
 			}
 			pods := map[string]*pod{}
 			for _, name := range []string{"p1", "p2"} {

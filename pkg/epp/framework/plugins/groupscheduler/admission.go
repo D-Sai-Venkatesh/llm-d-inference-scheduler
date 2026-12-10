@@ -31,10 +31,9 @@ type queueHead struct {
 	queue     flowcontrol.FlowQueueAccessor
 	requestID string
 	enqueued  time.Time
-	// tracked is false for a request that carries no prompt token ids; the
-	// group neither admits nor counts it.
+	// tracked is false for a request the group neither admits nor counts.
 	tracked bool
-	blocks  promptBlocks
+	trackedCall
 	session *session
 	thread  *thread
 }
@@ -49,7 +48,9 @@ func (g *GroupScheduler) NewState(context.Context) any { return nil }
 // when it still fits nowhere it keeps waiting, and no session behind it is
 // tried. At most one seat is given up per pass. Then the next request of the
 // admitted sessions under their in-flight cap is chosen by nextToServe. A
-// request the group does not track goes before it when older.
+// request the group does not track goes before it when older. A call of a turn
+// that holds GPU space goes before all of them, without checks: its turn
+// already took its place, and its prefilled KV waits under a lease.
 func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
 		return nil, nil //nolint:nilnil
@@ -58,8 +59,9 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	defer g.mu.Unlock()
 	now := g.now()
 	g.cleanUpIfDue(ctx, now)
+	g.releaseExpiredHolds(now)
 	gaveUpSeat := g.giveUpSeatOnOverBudgetPod(now)
-	var untracked, waiting *queueHead
+	var ofHeldTurn, untracked, waiting *queueHead
 	var admitted []*queueHead
 	numWaitingSessions := 0
 	band.IterateQueues(func(queue flowcontrol.FlowQueueAccessor) bool {
@@ -69,6 +71,10 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 		case !head.tracked:
 			if untracked == nil || head.enqueued.Before(untracked.enqueued) {
 				untracked = head
+			}
+		case head.ofHeldTurn:
+			if ofHeldTurn == nil || head.enqueued.Before(ofHeldTurn.enqueued) {
+				ofHeldTurn = head
 			}
 		case head.session.isAdmitted():
 			if head.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
@@ -82,6 +88,10 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 		}
 		return true
 	})
+	if ofHeldTurn != nil {
+		g.startRunning(ofHeldTurn)
+		return ofHeldTurn.queue, nil
+	}
 	if waiting != nil {
 		seated := g.seatOnBestPod(waiting.thread, waiting.blocks, false)
 		if !seated && !gaveUpSeat && g.giveUpSeatForWaiter(waiting.blocks, now) {
@@ -136,7 +146,7 @@ func (g *GroupScheduler) queueHeadOf(queue flowcontrol.FlowQueueAccessor) *queue
 		return nil
 	}
 	head := &queueHead{queue: queue, requestID: request.RequestID, enqueued: item.EnqueueTime()}
-	blocks, ok := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey)
+	call, ok := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey)
 	if !ok {
 		return head
 	}
@@ -144,7 +154,7 @@ func (g *GroupScheduler) queueHeadOf(queue flowcontrol.FlowQueueAccessor) *queue
 	if t == nil {
 		return head
 	}
-	head.tracked, head.blocks, head.session, head.thread = true, blocks, s, t
+	head.tracked, head.trackedCall, head.session, head.thread = true, call, s, t
 	return head
 }
 

@@ -42,6 +42,7 @@ var (
 	_ fwkplugin.ProducerPlugin       = &GroupScheduler{}
 	_ fwkrh.RequestHeaderProcessor   = &GroupScheduler{}
 	_ flowcontrol.FairnessPolicy     = &GroupScheduler{}
+	_ flowcontrol.OrderingPolicy     = &GroupScheduler{}
 	_ flowcontrol.SaturationDetector = &GroupScheduler{}
 	_ fwksched.Filter                = &GroupScheduler{}
 	_ fwkrh.PreRequest               = &GroupScheduler{}
@@ -58,14 +59,17 @@ type GroupScheduler struct {
 	sessions map[string]*session
 	// runningRequests is keyed by request id.
 	runningRequests map[string]*runningRequest
-	numDispatches   uint64
-	numSeatings     uint64
-	lastCleanupAt   time.Time
+	// heldTurns is keyed by turn key.
+	heldTurns     map[string]*heldTurn
+	numDispatches uint64
+	numSeatings   uint64
+	lastCleanupAt time.Time
 	// now is the clock, settable in tests.
 	now     func() time.Time
 	metrics *metrics
 
-	warnRequestWithoutTokens sync.Once
+	warnRequestWithoutTokens   sync.Once
+	warnPrefillWithoutHeldTurn sync.Once
 }
 
 // Factory builds a GroupScheduler from its parameters, and registers its
@@ -86,6 +90,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		pods:            map[fwkdl.ID]*pod{},
 		sessions:        map[string]*session{},
 		runningRequests: map[string]*runningRequest{},
+		heldTurns:       map[string]*heldTurn{},
 		now:             time.Now,
 	}
 	instance := name

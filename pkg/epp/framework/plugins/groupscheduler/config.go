@@ -67,8 +67,9 @@ type config struct {
 	// session. It defaults to 8.
 	Quantum int `json:"quantum,omitempty"`
 	// IdleSeconds is how long a seated thread with nothing waiting or running
-	// keeps its seat before the seat may be given to another. It defaults to
-	// 20.
+	// keeps its seat before the seat may be given to another, and how long a
+	// turn whose probe the P/D decider refused holds its GPU space with no call
+	// in flight. It defaults to 20.
 	IdleSeconds float64 `json:"idleSeconds,omitempty"`
 	// ForgetAfterSeconds is how long a session or thread with no seat, nothing
 	// waiting and nothing running is remembered after its last activity. It

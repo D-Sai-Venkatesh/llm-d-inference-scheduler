@@ -88,12 +88,18 @@ type thread struct {
 type runningRequest struct {
 	session *session
 	thread  *thread
+	kind    callKind
+	turnKey string
 	// pod is where the request runs and counts in the GPU space: its thread's
 	// seat, or the pod it was sent to instead; nil when it runs on no pod the
-	// scheduler knows.
+	// scheduler knows, or takes no space.
 	pod          *pod
 	prompts      [][]prefixhash.BlockHash
 	dispatchedAt time.Time
+	// podChosen is set once PreRequest has seen the pod chosen for it. A
+	// request abandoned after that was refused by a PreRequest plugin, as the
+	// P/D decider refuses a probe.
+	podChosen bool
 }
 
 // Consumes declares the agent and thread ids as required, so configuration
@@ -136,13 +142,14 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 
 // PreRequest adds a request's prompt blocks to the cache of the pod it is sent
 // to, which now holds them, and moves the request's GPU space there when the
-// pod is not its thread's seat. A request the group does not track is skipped.
+// pod is not the one it counts on. A request the group does not track is
+// skipped, and a prefill call takes no GPU space to move.
 func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	target := result.PrimaryEndpoint()
 	if request == nil || target == nil || target.GetMetadata() == nil {
 		return nil
 	}
-	blocks, tracked := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey)
+	call, tracked := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey)
 	if !tracked {
 		return nil
 	}
@@ -151,48 +158,65 @@ func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.Inferen
 	p := g.pods[target.GetMetadata().ID]
 	if p != nil {
 		g.resizeCacheToCPUTier(p)
-		addPromptsToCache(p.cache, blocks.prompts)
+		addPromptsToCache(p.cache, call.blocks.prompts)
 	}
-	if r := g.runningRequests[request.RequestID]; r != nil {
-		if r.pod != nil && r.pod != p {
-			g.metrics.offSeatRequests.Inc()
-		}
-		r.runOn(p)
+	r := g.runningRequests[request.RequestID]
+	if r == nil {
+		return nil
 	}
+	r.podChosen = true
+	if r.kind == prefillCall {
+		return nil
+	}
+	if r.pod != nil && r.pod != p {
+		g.metrics.offSeatRequests.Inc()
+	}
+	r.runOn(p)
 	return nil
 }
 
-// ResponseBody ends a running request on its last call, and records the
-// response's output token count on its thread. The count is zero when the
-// response carries no usage.
+// ResponseBody ends a running request on its last call. A served probe or
+// decode call completes its turn: it counts toward its session's quantum, and
+// its output token count, zero when the response carries no usage, is its
+// thread's growth. A prefill call's response is not the turn's answer.
 func (g *GroupScheduler) ResponseBody(_ context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if r := g.endRunning(request.RequestID); r != nil {
+	if r := g.endRunning(request.RequestID); r != nil && r.kind != prefillCall {
 		r.thread.lastResponseTokens = response.Usage.CompletionTokens
 		r.session.numCompletedRequestsSinceSeated++
 	}
 }
 
 // RequestAbandoned forgets a request that leaves before it is sent to a pod:
-// one dispatched by flow control and left with no endpoint, or one that never
-// left the queue.
+// one dispatched by flow control and left with no endpoint or refused, or one
+// that never left the queue. A probe refused once its pod was chosen, as the
+// P/D decider refuses it, keeps its GPU space for its turn's decode. A prefill
+// or decode call of a turn that holds GPU space ends the turn when abandoned,
+// since the coordinator then fails it.
 func (g *GroupScheduler) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	if request == nil {
 		return
 	}
+	call, tracked := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey)
+	if !tracked {
+		return
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.endRunning(request.RequestID) != nil {
-		return
-	}
-	if _, tracked := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey); !tracked {
-		return
-	}
-	if _, t := g.findOrCreateThread(request); t != nil && t.numWaitingRequests > 0 {
+	if r := g.runningRequests[request.RequestID]; r != nil {
+		if r.kind == probeCall && r.podChosen && r.turnKey != "" {
+			g.holdSpace(g.stopRunning(request.RequestID))
+			return
+		}
+		g.endRunning(request.RequestID)
+	} else if _, t := g.findOrCreateThread(request); t != nil && t.numWaitingRequests > 0 {
 		t.numWaitingRequests--
+	}
+	if call.ofHeldTurn {
+		g.releaseHold(call.turnKey)
 	}
 }

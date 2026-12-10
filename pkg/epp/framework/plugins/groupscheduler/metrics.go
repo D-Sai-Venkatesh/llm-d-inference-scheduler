@@ -46,6 +46,7 @@ type metrics struct {
 	untrackedRequests prometheus.Counter
 	reapedRequests    prometheus.Counter
 	offSeatRequests   prometheus.Counter
+	expiredHolds      prometheus.Counter
 	waitingSessions   prometheus.Gauge
 	state             *stateCollector
 }
@@ -76,6 +77,8 @@ func newMetrics(g *GroupScheduler, instance string) *metrics {
 		untrackedRequests: counter("untracked_requests_total", "Requests that carry no prompt token ids, which the group neither admits nor counts."),
 		reapedRequests:    counter("reaped_requests_total", "Requests counted as running for the running request timeout, whose end was not seen."),
 		offSeatRequests:   counter("off_seat_requests_total", "Requests sent to a pod other than their thread's seat."),
+		expiredHolds: counter("expired_holds_total",
+			"GPU space held for a turn whose probe the P/D decider refused, given back because no call of the turn came for the idle time."),
 		waitingSessions: prometheus.NewGauge(prometheus.GaugeOpts{
 			Subsystem:   metricsutil.LLMDRouterEndpointPickerSubsystem,
 			Name:        metricNamePrefix + "waiting_sessions",
@@ -86,10 +89,10 @@ func newMetrics(g *GroupScheduler, instance string) *metrics {
 			g:                   g,
 			seatedBlocks:        gauge("seated_blocks", "CPU tier blocks promised to the threads seated on the pod."),
 			seatBudgetBlocks:    gauge("seat_budget_blocks", "CPU tier blocks the threads seated on the pod may take."),
-			runningBlocks:       gauge("running_blocks", "GPU blocks of the requests running on the pod."),
+			runningBlocks:       gauge("running_blocks", "GPU blocks of the requests running on the pod, and of the turns holding space there."),
 			runningBudgetBlocks: gauge("running_budget_blocks", "GPU blocks the requests running on the pod may take."),
 			seatedThreads:       gauge("seated_threads", "Threads seated on the pod."),
-			runningRequests:     gauge("running_requests", "Requests running on the pod."),
+			runningRequests:     gauge("running_requests", "Requests running on the pod, and turns holding space there."),
 			admittedSessions: prometheus.NewDesc(
 				prometheus.BuildFQName("", metricsutil.LLMDRouterEndpointPickerSubsystem, metricNamePrefix+"admitted_sessions"),
 				metricsutil.HelpMsgWithStability("Sessions holding at least one seat.", metricHelpStability), nil, labels),
@@ -100,7 +103,7 @@ func newMetrics(g *GroupScheduler, instance string) *metrics {
 // collectors returns every collector to register.
 func (m *metrics) collectors() []prometheus.Collector {
 	return []prometheus.Collector{m.admissions, m.seatsGivenUp, m.untrackedRequests, m.reapedRequests,
-		m.offSeatRequests, m.waitingSessions, m.state}
+		m.offSeatRequests, m.expiredHolds, m.waitingSessions, m.state}
 }
 
 // stateCollector reports the gauges read from the scheduler's state.

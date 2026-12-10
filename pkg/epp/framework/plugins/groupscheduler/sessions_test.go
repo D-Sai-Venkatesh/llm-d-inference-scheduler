@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -47,17 +48,35 @@ type lifecycleStep struct {
 // group tracks it; without, it is not tracked.
 func newTestRequest(t *testing.T, g *GroupScheduler, id, agent, thread string, tokens []uint32) *fwksched.InferenceRequest {
 	t.Helper()
-	r := &fwksched.InferenceRequest{
-		RequestID: id,
-		Headers:   map[string]string{reqcommon.RequestIDHeaderKey: id},
-		Body:      &fwkrequest.InferenceRequestBody{},
+	return newTestCall(t, g, queuedRequest{id: id, agent: agent, thread: thread, tokens: tokens})
+}
+
+// newTestCall returns the request h that went through RequestHeader, with the
+// headers a coordinator sets on a call of its kind, and its turn as its
+// x-request-id, or its id when it has no turn.
+func newTestCall(t *testing.T, g *GroupScheduler, h queuedRequest) *fwksched.InferenceRequest {
+	t.Helper()
+	turn := h.turn
+	if turn == "" {
+		turn = h.id
 	}
-	if agent != "" {
-		r.PutAttribute(agentidentity.AgentIdentityKey, agent)
-		r.PutAttribute(agentidentity.ThreadIDKey, thread)
+	headers := map[string]string{reqcommon.RequestIDHeaderKey: turn}
+	switch h.call {
+	case probeCall:
+		headers[reqcommon.EPPProfileHeaderKey] = routing.StageDecode
+		headers[routing.PreferHeader] = routing.PreferIfAvailable
+	case prefillCall:
+		headers[reqcommon.EPPProfileHeaderKey] = routing.StagePrefill
+	case encodeCall:
+		headers[reqcommon.EPPProfileHeaderKey] = routing.StageEncode
 	}
-	if tokens != nil {
-		r.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest([][]uint32{tokens})
+	r := &fwksched.InferenceRequest{RequestID: h.id, Headers: headers, Body: &fwkrequest.InferenceRequestBody{}}
+	if h.agent != "" {
+		r.PutAttribute(agentidentity.AgentIdentityKey, h.agent)
+		r.PutAttribute(agentidentity.ThreadIDKey, h.thread)
+	}
+	if h.tokens != nil {
+		r.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest([][]uint32{h.tokens})
 	}
 	require.NoError(t, g.RequestHeader(t.Context(), r))
 	return r

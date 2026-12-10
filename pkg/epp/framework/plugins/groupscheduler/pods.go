@@ -90,12 +90,13 @@ func (g *GroupScheduler) Extract(_ context.Context, event fwkdl.EndpointEvent) e
 	return nil
 }
 
-// removePod drops the pod with its cache and seated space. Its threads lose
-// their seats and are seated again on their next request.
+// removePod drops the pod with its cache and spaces. Its threads lose their
+// seats: a session left with no seat joins the admission queue, and a thread of
+// a session seated elsewhere is seated again on its next request.
 func (g *GroupScheduler) removePod(id fwkdl.ID, p *pod) {
+	now := g.now()
 	for t := range p.seatedThreads {
-		t.seat = nil
-		t.blocksOnSeat = nil
+		g.releaseSeat(t, now)
 	}
 	delete(g.pods, id)
 }

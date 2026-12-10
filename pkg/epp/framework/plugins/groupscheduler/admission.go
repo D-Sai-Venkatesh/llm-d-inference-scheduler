@@ -42,11 +42,13 @@ type queueHead struct {
 // NewState returns no per-band state: the group keeps its state in the plugin.
 func (g *GroupScheduler) NewState(context.Context) any { return nil }
 
-// Pick chooses the queue whose head request is dispatched next. First the
-// waiting session that joined the admission queue first, when its oldest
-// waiting request arrived, is seated where it fits best; when it fits nowhere
-// it keeps waiting, and no session behind it is tried. Then the next request of
-// the admitted sessions under their in-flight cap is chosen by nextToServe. A
+// Pick chooses the queue whose head request is dispatched next. First, a pod
+// over its seat budget gives up one seat. Then the waiting session that joined
+// the admission queue first is seated where it fits best; when it fits
+// nowhere, one seat is given up for it if any may be, and it is tried again;
+// when it still fits nowhere it keeps waiting, and no session behind it is
+// tried. At most one seat is given up per pass. Then the next request of the
+// admitted sessions under their in-flight cap is chosen by nextToServe. A
 // request the group does not track goes before it when older.
 func (g *GroupScheduler) Pick(_ context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
@@ -54,6 +56,8 @@ func (g *GroupScheduler) Pick(_ context.Context, band flowcontrol.PriorityBandAc
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
+	gaveUpSeat := g.giveUpSeatOnOverBudgetPod(now)
 	var untracked, waiting *queueHead
 	var admitted []*queueHead
 	band.IterateQueues(func(queue flowcontrol.FlowQueueAccessor) bool {
@@ -68,17 +72,24 @@ func (g *GroupScheduler) Pick(_ context.Context, band flowcontrol.PriorityBandAc
 			if head.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
 				admitted = append(admitted, head)
 			}
-		case waiting == nil || head.enqueued.Before(waiting.enqueued):
+		case waiting == nil || head.joinedAdmissionQueueAt().Before(waiting.joinedAdmissionQueueAt()):
 			waiting = head
 		}
 		return true
 	})
-	if waiting != nil && g.seatOnBestPod(waiting.thread, waiting.blocks, false) {
-		// Charged when seated: its request may still wait for the GPU, and the
-		// next waiting session must see the space taken.
-		g.chargeSeat(waiting.thread, waiting.blocks)
-		if waiting.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
-			admitted = append(admitted, waiting)
+	if waiting != nil {
+		seated := g.seatOnBestPod(waiting.thread, waiting.blocks, false)
+		if !seated && !gaveUpSeat && g.giveUpSeatForWaiter(waiting.blocks, now) {
+			seated = g.seatOnBestPod(waiting.thread, waiting.blocks, false)
+		}
+		if seated {
+			g.startQuantum(waiting.session)
+			// Charged when seated: its request may still wait for the GPU, and
+			// the next waiting session must see the space taken.
+			g.chargeSeat(waiting.thread, waiting.blocks)
+			if waiting.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
+				admitted = append(admitted, waiting)
+			}
 		}
 	}
 	next := g.nextToServe(admitted)
@@ -90,6 +101,16 @@ func (g *GroupScheduler) Pick(_ context.Context, band flowcontrol.PriorityBandAc
 	}
 	g.startRunning(next)
 	return next.queue, nil
+}
+
+// joinedAdmissionQueueAt is when the head's session joined the admission
+// queue: when its oldest waiting request arrived, or, when later, when it lost
+// its last seat.
+func (h *queueHead) joinedAdmissionQueueAt() time.Time {
+	if h.session.lostLastSeatAt.After(h.enqueued) {
+		return h.session.lostLastSeatAt
+	}
+	return h.enqueued
 }
 
 // queueHeadOf returns the queue's head request, or nil when the queue is

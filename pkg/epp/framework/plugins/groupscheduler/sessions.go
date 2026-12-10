@@ -18,6 +18,7 @@ package groupscheduler
 
 import (
 	"context"
+	"time"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -35,6 +36,15 @@ type session struct {
 	// lastDispatchNumber numbers the session's last dispatched request among
 	// all dispatches, zero before its first.
 	lastDispatchNumber uint64
+	// seatingNumber numbers the session's last seating among all seatings: the
+	// lower, the longer it has been seated.
+	seatingNumber uint64
+	// numCompletedRequestsSinceSeated counts the requests of its threads that
+	// completed since it was last seated; its quantum is done at the quantum.
+	numCompletedRequestsSinceSeated int
+	// lostLastSeatAt is when the session last lost its last seat, the moment it
+	// joined the admission queue again; zero if it never did.
+	lostLastSeatAt time.Time
 }
 
 // isAdmitted reports whether the session holds a seat. It is admitted when its
@@ -51,6 +61,14 @@ func (s *session) isAdmitted() bool {
 // thread is one stream of requests inside a session: the main conversation or
 // one sub-agent.
 type thread struct {
+	session *session
+	// numWaitingRequests counts its requests that arrived and are not
+	// dispatched yet, and numRunningRequests those dispatched and not ended.
+	numWaitingRequests int
+	numRunningRequests int
+	// lastActivityAt is when one of its requests last arrived, was dispatched,
+	// or ended.
+	lastActivityAt time.Time
 	// lastResponseTokens is the output length of the thread's last completed
 	// request, by which its next prompt is expected to be longer. It is cleared
 	// when the next request is dispatched, since that prompt includes the
@@ -109,7 +127,7 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 	}
 	t := s.threads[threadID]
 	if t == nil {
-		t = &thread{}
+		t = &thread{session: s}
 		s.threads[threadID] = t
 	}
 	return s, t
@@ -151,16 +169,26 @@ func (g *GroupScheduler) ResponseBody(_ context.Context, request *fwksched.Infer
 	defer g.mu.Unlock()
 	if r := g.endRunning(request.RequestID); r != nil {
 		r.thread.lastResponseTokens = response.Usage.CompletionTokens
+		r.session.numCompletedRequestsSinceSeated++
 	}
 }
 
-// RequestAbandoned ends a request that leaves before it is sent to a pod, as
-// when no endpoint is left for it after flow control dispatched it.
+// RequestAbandoned forgets a request that leaves before it is sent to a pod:
+// one dispatched by flow control and left with no endpoint, or one that never
+// left the queue.
 func (g *GroupScheduler) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	if request == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.endRunning(request.RequestID)
+	if g.endRunning(request.RequestID) != nil {
+		return
+	}
+	if _, tracked := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey); !tracked {
+		return
+	}
+	if _, t := g.findOrCreateThread(request); t != nil && t.numWaitingRequests > 0 {
+		t.numWaitingRequests--
+	}
 }

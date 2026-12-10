@@ -48,6 +48,9 @@ func (g *GroupScheduler) nextToServe(admitted []*queueHead) *queueHead {
 	goesBefore := servingOrders[g.cfg.ServingOrder]
 	firstOnPod := map[*pod]*queueHead{}
 	for _, h := range admitted {
+		if !h.session.isAdmitted() {
+			continue // it gave up its seats in this pass
+		}
 		if h.thread.seat == nil && g.seatOnBestPod(h.thread, h.blocks, true) {
 			g.chargeSeat(h.thread, h.blocks)
 		}
@@ -91,6 +94,11 @@ func (g *GroupScheduler) startRunning(h *queueHead) {
 	g.numDispatches++
 	h.session.lastDispatchNumber = g.numDispatches
 	h.session.numRunningRequests++
+	if h.thread.numWaitingRequests > 0 {
+		h.thread.numWaitingRequests--
+	}
+	h.thread.numRunningRequests++
+	h.thread.lastActivityAt = g.now()
 	g.chargeSeat(h.thread, h.blocks)
 	r := &runningRequest{session: h.session, thread: h.thread, prompts: h.blocks.prompts}
 	r.runOn(h.thread.seat)
@@ -107,6 +115,8 @@ func (g *GroupScheduler) endRunning(requestID string) *runningRequest {
 	delete(g.runningRequests, requestID)
 	r.runOn(nil)
 	r.session.numRunningRequests--
+	r.thread.numRunningRequests--
+	r.thread.lastActivityAt = g.now()
 	return r
 }
 

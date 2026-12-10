@@ -26,6 +26,8 @@ const (
 	defaultCPUTierSpaceFraction          = 0.95
 	defaultBlockSizeTokens               = 64
 	defaultMaxInFlightRequestsPerSession = 64
+	defaultQuantum                       = 8
+	defaultIdleSeconds                   = 20
 
 	servingOrderLeastRecentlyServed = "leastRecentlyServed"
 	servingOrderFCFS                = "fcfs"
@@ -57,6 +59,14 @@ type config struct {
 	// "leastRecentlyServed", the default, serves the session served longest ago
 	// first; "fcfs" serves the request that arrived first.
 	ServingOrder string `json:"servingOrder,omitempty"`
+	// Quantum is how many of a session's requests complete, counted from when
+	// it is seated, before it may be asked to give its seats to a waiting
+	// session. It defaults to 8.
+	Quantum int `json:"quantum,omitempty"`
+	// IdleSeconds is how long a seated thread with nothing waiting or running
+	// keeps its seat before the seat may be given to another. It defaults to
+	// 20.
+	IdleSeconds float64 `json:"idleSeconds,omitempty"`
 }
 
 func defaultConfig() config {
@@ -67,6 +77,8 @@ func defaultConfig() config {
 
 		MaxInFlightRequestsPerSession: defaultMaxInFlightRequestsPerSession,
 		ServingOrder:                  servingOrderLeastRecentlyServed,
+		Quantum:                       defaultQuantum,
+		IdleSeconds:                   defaultIdleSeconds,
 	}
 }
 
@@ -85,6 +97,9 @@ func (c config) validate() error {
 	}
 	if c.MaxInFlightRequestsPerSession <= 0 {
 		return fmt.Errorf("maxInFlightRequestsPerSession must be positive, got %d", c.MaxInFlightRequestsPerSession)
+	}
+	if c.Quantum <= 0 || c.IdleSeconds <= 0 {
+		return fmt.Errorf("quantum and idleSeconds must be positive, got %d and %v", c.Quantum, c.IdleSeconds)
 	}
 	if _, ok := servingOrders[c.ServingOrder]; !ok {
 		return fmt.Errorf("servingOrder must be %q or %q, got %q",

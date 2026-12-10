@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -58,6 +59,9 @@ type GroupScheduler struct {
 	// runningRequests is keyed by request id.
 	runningRequests map[string]*runningRequest
 	numDispatches   uint64
+	numSeatings     uint64
+	// now is the clock, settable in tests.
+	now func() time.Time
 
 	warnRequestWithoutTokens sync.Once
 }
@@ -79,6 +83,7 @@ func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkp
 		pods:            map[fwkdl.ID]*pod{},
 		sessions:        map[string]*session{},
 		runningRequests: map[string]*runningRequest{},
+		now:             time.Now,
 	}, nil
 }
 

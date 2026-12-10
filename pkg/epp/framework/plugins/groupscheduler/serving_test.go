@@ -19,12 +19,10 @@ package groupscheduler
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
@@ -36,7 +34,7 @@ type servingStep struct {
 	want      string
 	ended     string
 	abandoned string
-	sent      queuedRequest
+	sent      string
 	sentTo    string
 }
 
@@ -153,7 +151,7 @@ func TestServing(t *testing.T) {
 			pods: 2,
 			steps: []servingStep{
 				pick("A1", queued("A1", "A", tokenRange(1, 16), 0)),
-				{sent: queued("A1", "A", tokenRange(1, 16), 0), sentTo: "p2"},
+				{sent: "A1", sentTo: "p2"},
 			},
 			wantRunningBlocks: map[string]int{"p1": 0, "p2": 4},
 		},
@@ -170,18 +168,17 @@ func TestServing(t *testing.T) {
 				ep := newTestEndpoint(name, bylabel.RoleDecode, nil)
 				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 			}
-			start := time.Now()
+			tr := newTestTraffic(t, g)
 			for i, s := range tt.steps {
 				switch {
 				case s.ended != "":
-					g.ResponseBody(t.Context(), newTestRequest(t, g, s.ended, "", "", nil), &fwkrh.Response{EndOfStream: true}, nil)
+					tr.respond(s.ended, true, 0)
 				case s.abandoned != "":
-					g.RequestAbandoned(t.Context(), newTestRequest(t, g, s.abandoned, "", "", nil))
+					tr.abandon(s.abandoned)
 				case s.sentTo != "":
-					request := newTestRequest(t, g, s.sent.id, s.sent.agent, s.sent.thread, s.sent.tokens)
-					require.NoError(t, g.PreRequest(t.Context(), request, sentToPod(s.sentTo)))
+					tr.sendTo(s.sent, s.sentTo)
 				default:
-					require.Equal(t, s.want, pickOnce(t, g, start, s.heads), "step %d", i)
+					require.Equal(t, s.want, tr.pick(s.heads...), "step %d", i)
 				}
 			}
 			if tt.wantRunningBlocks != nil {

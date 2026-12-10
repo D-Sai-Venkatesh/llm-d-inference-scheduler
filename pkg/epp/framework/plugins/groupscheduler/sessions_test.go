@@ -18,7 +18,6 @@ package groupscheduler
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,7 +25,6 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
@@ -127,22 +125,19 @@ func TestRequestLifecycle(t *testing.T) {
 				ep := newTestEndpoint(name, bylabel.RoleDecode, nil)
 				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 			}
-			start := time.Now()
+			tr := newTestTraffic(t, g)
 			for i, s := range tt.steps {
-				tokens := []uint32{1, 2, 3}
-				if s.untracked {
-					tokens = nil
-				}
 				if s.sentTo != "" {
+					tokens := []uint32{1, 2, 3}
+					if s.untracked {
+						tokens = nil
+					}
 					head := queuedRequest{id: s.request, agent: s.agent, thread: s.thread, tokens: tokens, arrived: i}
-					require.Equal(t, s.request, pickOnce(t, g, start, []queuedRequest{head}), "step %d", i)
-					request := newTestRequest(t, g, s.request, s.agent, s.thread, tokens)
-					require.NoError(t, g.PreRequest(t.Context(), request, sentToPod(s.sentTo)))
+					require.Equal(t, s.request, tr.pick(head), "step %d", i)
+					tr.sendTo(s.request, s.sentTo)
 					continue
 				}
-				response := &fwkrh.Response{EndOfStream: s.endOfStream}
-				response.Usage.CompletionTokens = s.outputTokens
-				g.ResponseBody(t.Context(), newTestRequest(t, g, s.request, s.agent, s.thread, tokens), response, nil)
+				tr.respond(s.request, s.endOfStream, s.outputTokens)
 			}
 			var gotRunning map[string]string
 			for id, r := range g.runningRequests {

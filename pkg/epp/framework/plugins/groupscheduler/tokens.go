@@ -48,8 +48,8 @@ func (g *GroupScheduler) Produces() map[fwkplugin.DataKey]any {
 }
 
 // RequestHeader computes the request's prompt blocks once, from the token ids
-// it carries. A request that carries none gets no blocks, and the group does
-// not track it.
+// it carries, and counts the request as waiting on its thread. A request that
+// carries none gets no blocks, and the group does not track it.
 func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.InferenceRequest) error {
 	if request == nil {
 		return nil
@@ -69,6 +69,12 @@ func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.In
 	}
 	prompts, promptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, tokenized, g.cfg.BlockSizeTokens, math.MaxInt)
 	request.PutAttribute(promptBlocksKey, promptBlocks{prompts: prompts, promptTokens: promptTokens})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, t := g.findOrCreateThread(request); t != nil {
+		t.numWaitingRequests++
+		t.lastActivityAt = g.now()
+	}
 	return nil
 }
 

@@ -91,8 +91,9 @@ type runningRequest struct {
 	// pod is where the request runs and counts in the GPU space: its thread's
 	// seat, or the pod it was sent to instead; nil when it runs on no pod the
 	// scheduler knows.
-	pod     *pod
-	prompts [][]prefixhash.BlockHash
+	pod          *pod
+	prompts      [][]prefixhash.BlockHash
+	dispatchedAt time.Time
 }
 
 // Consumes declares the agent and thread ids as required, so configuration

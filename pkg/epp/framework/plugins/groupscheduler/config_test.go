@@ -38,6 +38,7 @@ func TestFactoryRejectsInvalidParameters(t *testing.T) {
 		{name: "unknown_serving_order", params: `{"servingOrder":"lifo"}`},
 		{name: "zero_quantum", params: `{"quantum":0}`},
 		{name: "negative_idle_time", params: `{"idleSeconds":-1}`},
+		{name: "zero_cleanup_interval", params: `{"cleanupIntervalSeconds":0}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

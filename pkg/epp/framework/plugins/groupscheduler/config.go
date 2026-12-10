@@ -28,6 +28,9 @@ const (
 	defaultMaxInFlightRequestsPerSession = 64
 	defaultQuantum                       = 8
 	defaultIdleSeconds                   = 20
+	defaultForgetAfterSeconds            = 3600
+	defaultRunningRequestTimeoutSeconds  = 9300
+	defaultCleanupIntervalSeconds        = 60
 
 	servingOrderLeastRecentlyServed = "leastRecentlyServed"
 	servingOrderFCFS                = "fcfs"
@@ -67,6 +70,17 @@ type config struct {
 	// keeps its seat before the seat may be given to another. It defaults to
 	// 20.
 	IdleSeconds float64 `json:"idleSeconds,omitempty"`
+	// ForgetAfterSeconds is how long a session or thread with no seat, nothing
+	// waiting and nothing running is remembered after its last activity. It
+	// defaults to 3600.
+	ForgetAfterSeconds float64 `json:"forgetAfterSeconds,omitempty"`
+	// RunningRequestTimeoutSeconds is how long a request may count as running:
+	// one still running then is taken as lost, its end unseen, and stops
+	// counting. It defaults to 9300.
+	RunningRequestTimeoutSeconds float64 `json:"runningRequestTimeoutSeconds,omitempty"`
+	// CleanupIntervalSeconds is how often the scheduler looks for lost requests
+	// and for sessions and threads to forget. It defaults to 60.
+	CleanupIntervalSeconds float64 `json:"cleanupIntervalSeconds,omitempty"`
 }
 
 func defaultConfig() config {
@@ -79,6 +93,9 @@ func defaultConfig() config {
 		ServingOrder:                  servingOrderLeastRecentlyServed,
 		Quantum:                       defaultQuantum,
 		IdleSeconds:                   defaultIdleSeconds,
+		ForgetAfterSeconds:            defaultForgetAfterSeconds,
+		RunningRequestTimeoutSeconds:  defaultRunningRequestTimeoutSeconds,
+		CleanupIntervalSeconds:        defaultCleanupIntervalSeconds,
 	}
 }
 
@@ -100,6 +117,9 @@ func (c config) validate() error {
 	}
 	if c.Quantum <= 0 || c.IdleSeconds <= 0 {
 		return fmt.Errorf("quantum and idleSeconds must be positive, got %d and %v", c.Quantum, c.IdleSeconds)
+	}
+	if c.ForgetAfterSeconds <= 0 || c.RunningRequestTimeoutSeconds <= 0 || c.CleanupIntervalSeconds <= 0 {
+		return errors.New("forgetAfterSeconds, runningRequestTimeoutSeconds and cleanupIntervalSeconds must be positive")
 	}
 	if _, ok := servingOrders[c.ServingOrder]; !ok {
 		return fmt.Errorf("servingOrder must be %q or %q, got %q",

@@ -157,12 +157,22 @@ func TestPlacement(t *testing.T) {
 	full := seatedTokens{tokens: tokenRange(201, 560)} // 90 blocks
 	tests := []struct {
 		name           string
+		params         string
+		metrics        map[string]*fwkdl.Metrics
 		cached         map[string][]uint32
 		seated         map[string][]seatedTokens
 		tokens         []uint32
 		evenOverBudget bool
 		want           string
 	}{
+		{
+			// p1 is empty, so it would take any thread if its sizes were known.
+			name:    "pod_that_has_not_reported_its_sizes_takes_no_seat",
+			params:  `{"blockSizeTokens":4}`,
+			metrics: map[string]*fwkdl.Metrics{"p2": {KvCacheMaxTokenCapacity: 400}},
+			seated:  map[string][]seatedTokens{"p2": {full}},
+			tokens:  tokenRange(1, 40),
+		},
 		{
 			name:   "warm_pod_wins_over_free_space",
 			cached: map[string][]uint32{"p1": tokenRange(1, 16)},
@@ -224,7 +234,11 @@ func TestPlacement(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400}`)
+			params := tt.params
+			if params == "" {
+				params = `{"blockSizeTokens":4,"cpuTierSpaceTokens":400}`
+			}
+			g := newTestScheduler(t, params)
 			blocksOf := func(tokens []uint32) promptBlocks {
 				b, ok := fwksched.ReadRequestAttribute[promptBlocks](newTestRequest(t, g, "b", "", "", tokens), promptBlocksKey)
 				require.True(t, ok)
@@ -232,7 +246,7 @@ func TestPlacement(t *testing.T) {
 			}
 			pods := map[string]*pod{}
 			for _, name := range []string{"p1", "p2"} {
-				ep := newTestEndpoint(name, bylabel.RoleDecode, nil)
+				ep := newTestEndpoint(name, bylabel.RoleDecode, tt.metrics[name])
 				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 				pods[name] = g.pods[ep.GetMetadata().ID]
 				g.resizeCacheToCPUTier(pods[name])

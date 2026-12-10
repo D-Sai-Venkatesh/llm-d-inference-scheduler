@@ -100,7 +100,7 @@ func (g *GroupScheduler) startRunning(h *queueHead) {
 	h.thread.numRunningRequests++
 	h.thread.lastActivityAt = g.now()
 	g.chargeSeat(h.thread, h.blocks)
-	r := &runningRequest{session: h.session, thread: h.thread, prompts: h.blocks.prompts}
+	r := &runningRequest{session: h.session, thread: h.thread, prompts: h.blocks.prompts, dispatchedAt: g.now()}
 	r.runOn(h.thread.seat)
 	g.runningRequests[h.requestID] = r
 }

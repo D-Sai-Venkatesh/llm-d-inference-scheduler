@@ -60,6 +60,7 @@ type GroupScheduler struct {
 	runningRequests map[string]*runningRequest
 	numDispatches   uint64
 	numSeatings     uint64
+	lastCleanupAt   time.Time
 	// now is the clock, settable in tests.
 	now func() time.Time
 

@@ -42,21 +42,22 @@ type queueHead struct {
 // NewState returns no per-band state: the group keeps its state in the plugin.
 func (g *GroupScheduler) NewState(context.Context) any { return nil }
 
-// Pick chooses the queue whose head request is dispatched next. First, a pod
-// over its seat budget gives up one seat. Then the waiting session that joined
+// Pick chooses the queue whose head request is dispatched next. It first runs
+// the cleanup when due. Then a pod over its seat budget gives up one seat. Then the waiting session that joined
 // the admission queue first is seated where it fits best; when it fits
 // nowhere, one seat is given up for it if any may be, and it is tried again;
 // when it still fits nowhere it keeps waiting, and no session behind it is
 // tried. At most one seat is given up per pass. Then the next request of the
 // admitted sessions under their in-flight cap is chosen by nextToServe. A
 // request the group does not track goes before it when older.
-func (g *GroupScheduler) Pick(_ context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
+func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
 		return nil, nil //nolint:nilnil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
+	g.cleanUpIfDue(ctx, now)
 	gaveUpSeat := g.giveUpSeatOnOverBudgetPod(now)
 	var untracked, waiting *queueHead
 	var admitted []*queueHead

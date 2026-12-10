@@ -97,8 +97,8 @@ func (c podChoice) fits() bool {
 }
 
 // choosePod returns the best pod for a thread with these blocks, by
-// betterThan, among those accept takes, or a choice with no pod. The caller
-// holds g.mu.
+// betterThan, among those accept takes and whose sizes are known, or a choice
+// with no pod. The caller holds g.mu.
 func (g *GroupScheduler) choosePod(blocks promptBlocks, accept func(podChoice) bool) podChoice {
 	total := 0
 	for _, n := range blocks.promptTokens {
@@ -106,6 +106,9 @@ func (g *GroupScheduler) choosePod(blocks promptBlocks, accept func(podChoice) b
 	}
 	var best podChoice
 	for id, p := range g.pods {
+		if _, cpuTierTokens := g.kvSpaceTokens(p); cpuTierTokens == 0 {
+			continue // a pod that has not reported its sizes takes no seats
+		}
 		g.resizeCacheToCPUTier(p)
 		space := &p.seatedSpace
 		c := podChoice{

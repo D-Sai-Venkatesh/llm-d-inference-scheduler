@@ -22,9 +22,13 @@ import (
 )
 
 const (
-	defaultGPUSpaceFraction     = 0.80
-	defaultCPUTierSpaceFraction = 0.95
-	defaultBlockSizeTokens      = 64
+	defaultGPUSpaceFraction              = 0.80
+	defaultCPUTierSpaceFraction          = 0.95
+	defaultBlockSizeTokens               = 64
+	defaultMaxInFlightRequestsPerSession = 64
+
+	servingOrderLeastRecentlyServed = "leastRecentlyServed"
+	servingOrderFCFS                = "fcfs"
 )
 
 // config holds the plugin parameters. A space left at zero is taken from what
@@ -46,6 +50,13 @@ type config struct {
 	// BlockSizeTokens is the number of tokens per block in the scheduler's
 	// index. It need not match the model server's block size.
 	BlockSizeTokens int `json:"blockSizeTokens,omitempty"`
+	// MaxInFlightRequestsPerSession bounds how many requests of one session
+	// may run at once. It defaults to 64.
+	MaxInFlightRequestsPerSession int `json:"maxInFlightRequestsPerSession,omitempty"`
+	// ServingOrder orders the requests waiting on one pod:
+	// "leastRecentlyServed", the default, serves the session served longest ago
+	// first; "fcfs" serves the request that arrived first.
+	ServingOrder string `json:"servingOrder,omitempty"`
 }
 
 func defaultConfig() config {
@@ -53,6 +64,9 @@ func defaultConfig() config {
 		GPUSpaceFraction:     defaultGPUSpaceFraction,
 		CPUTierSpaceFraction: defaultCPUTierSpaceFraction,
 		BlockSizeTokens:      defaultBlockSizeTokens,
+
+		MaxInFlightRequestsPerSession: defaultMaxInFlightRequestsPerSession,
+		ServingOrder:                  servingOrderLeastRecentlyServed,
 	}
 }
 
@@ -68,6 +82,13 @@ func (c config) validate() error {
 	}
 	if c.BlockSizeTokens <= 0 {
 		return fmt.Errorf("blockSizeTokens must be positive, got %d", c.BlockSizeTokens)
+	}
+	if c.MaxInFlightRequestsPerSession <= 0 {
+		return fmt.Errorf("maxInFlightRequestsPerSession must be positive, got %d", c.MaxInFlightRequestsPerSession)
+	}
+	if _, ok := servingOrders[c.ServingOrder]; !ok {
+		return fmt.Errorf("servingOrder must be %q or %q, got %q",
+			servingOrderLeastRecentlyServed, servingOrderFCFS, c.ServingOrder)
 	}
 	return nil
 }

@@ -1,0 +1,128 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package groupscheduler
+
+import (
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+)
+
+// servingOrders hold, for each order in which a pod may serve the requests
+// waiting on it, whether head a goes before head b.
+var servingOrders = map[string]func(a, b *queueHead) bool{
+	// The session served longest ago goes first, its blocks being the closest
+	// to the eviction end of the pod's cache. A session not served yet goes
+	// before any served one.
+	servingOrderLeastRecentlyServed: func(a, b *queueHead) bool {
+		if a.session.lastDispatchNumber != b.session.lastDispatchNumber {
+			return a.session.lastDispatchNumber < b.session.lastDispatchNumber
+		}
+		return a.enqueued.Before(b.enqueued)
+	},
+	servingOrderFCFS: func(a, b *queueHead) bool {
+		return a.enqueued.Before(b.enqueued)
+	},
+}
+
+// nextToServe returns the request of an admitted session that goes next, or
+// nil. On each pod only the first request in the serving order may go, and
+// only when it fits on the pod's GPU: one that does not fit holds the pod, so
+// that a large context is not overtaken by small ones. Across pods, the oldest
+// of the requests that may go goes. A new thread of an admitted session is
+// seated first, even over budget, since seated sessions come before waiting
+// ones. The caller holds g.mu.
+func (g *GroupScheduler) nextToServe(admitted []*queueHead) *queueHead {
+	goesBefore := servingOrders[g.cfg.ServingOrder]
+	firstOnPod := map[*pod]*queueHead{}
+	for _, h := range admitted {
+		if h.thread.seat == nil && g.seatOnBestPod(h.thread, h.blocks, true) {
+			g.chargeSeat(h.thread, h.blocks)
+		}
+		if h.thread.seat == nil {
+			continue // no decode pod is known
+		}
+		if first := firstOnPod[h.thread.seat]; first == nil || goesBefore(h, first) {
+			firstOnPod[h.thread.seat] = h
+		}
+	}
+	var next *queueHead
+	for p, h := range firstOnPod {
+		if g.fitsOnGPU(p, h.blocks.prompts) && (next == nil || h.enqueued.Before(next.enqueued)) {
+			next = h
+		}
+	}
+	return next
+}
+
+// fitsOnGPU reports whether a request may run on the pod beside the requests
+// already running there: the pod is below maxNumSeqs, and the request's blocks
+// fit in the pod's GPU budget. With nothing running any request fits: one
+// request is bounded by the model server's maximum model length, which the
+// server sizes to fit its own KV.
+func (g *GroupScheduler) fitsOnGPU(p *pod, prompts [][]prefixhash.BlockHash) bool {
+	if p.numRunningRequests == 0 {
+		return true
+	}
+	if g.cfg.MaxNumSeqs > 0 && p.numRunningRequests >= g.cfg.MaxNumSeqs {
+		return false
+	}
+	space := &p.runningSpace
+	return space.numBlocksUsed()+space.numBlocksNotUsed(prompts) <= g.maxBlocksForRunningRequests(p)
+}
+
+// startRunning records a dispatched request as running on its thread's seat.
+// Its blocks count in the seat's CPU tier space, in place of the thread's last
+// ones, and in the pod's GPU space, and it counts toward the pod's and the
+// session's running requests. The caller holds g.mu.
+func (g *GroupScheduler) startRunning(h *queueHead) {
+	g.numDispatches++
+	h.session.lastDispatchNumber = g.numDispatches
+	h.session.numRunningRequests++
+	g.chargeSeat(h.thread, h.blocks)
+	r := &runningRequest{session: h.session, thread: h.thread, prompts: h.blocks.prompts}
+	r.runOn(h.thread.seat)
+	g.runningRequests[h.requestID] = r
+}
+
+// endRunning releases a running request's GPU space and counts, and returns
+// it, or nil when the request is not running. The caller holds g.mu.
+func (g *GroupScheduler) endRunning(requestID string) *runningRequest {
+	r := g.runningRequests[requestID]
+	if r == nil {
+		return nil
+	}
+	delete(g.runningRequests, requestID)
+	r.runOn(nil)
+	r.session.numRunningRequests--
+	return r
+}
+
+// runOn moves the request's GPU space and count to pod p, or releases them
+// when p is nil.
+func (r *runningRequest) runOn(p *pod) {
+	if r.pod == p {
+		return
+	}
+	if r.pod != nil {
+		r.pod.runningSpace.releasePrompts(r.prompts)
+		r.pod.numRunningRequests--
+	}
+	if p != nil {
+		p.runningSpace.replacePrompts(nil, r.prompts)
+		p.numRunningRequests++
+	}
+	r.pod = p
+}

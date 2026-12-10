@@ -32,8 +32,14 @@ type pod struct {
 	// cache is the pod's index: an LRU of the hashes of the blocks the pod is
 	// expected to have cached, in blocks of blockSizeTokens tokens. It changes
 	// only when a request is sent to the pod, and by LRU eviction.
-	cache       *approximateprefix.HashLRU
-	seatedSpace seatedSpace
+	cache *approximateprefix.HashLRU
+	// seatedSpace is the CPU tier space promised to the seated threads: room
+	// for each one's last prompt.
+	seatedSpace blockSpace
+	// runningSpace is the GPU space of the requests running on the pod, and
+	// numRunningRequests their count.
+	runningSpace       blockSpace
+	numRunningRequests int
 }
 
 // RegisterDependencies subscribes the plugin to endpoint add and delete events.
@@ -77,7 +83,8 @@ func (g *GroupScheduler) Extract(_ context.Context, event fwkdl.EndpointEvent) e
 			endpoint:      event.Endpoint,
 			seatedThreads: map[*thread]struct{}{},
 			cache:         approximateprefix.NewHashLRU(0),
-			seatedSpace:   newSeatedSpace(),
+			seatedSpace:   newBlockSpace(),
+			runningSpace:  newBlockSpace(),
 		}
 	}
 	return nil
@@ -140,4 +147,11 @@ func (g *GroupScheduler) resizeCacheToCPUTier(p *pod) {
 func (g *GroupScheduler) maxBlocksForSeatedThreads(p *pod) int {
 	_, cpuTierTokens := g.kvSpaceTokens(p)
 	return int(g.cfg.CPUTierSpaceFraction*float64(cpuTierTokens)) / g.cfg.BlockSizeTokens
+}
+
+// maxBlocksForRunningRequests is the share of the pod's GPU space, in blocks,
+// that the requests running on it may take.
+func (g *GroupScheduler) maxBlocksForRunningRequests(p *pod) int {
+	gpuTokens, _ := g.kvSpaceTokens(p)
+	return int(g.cfg.GPUSpaceFraction*float64(gpuTokens)) / g.cfg.BlockSizeTokens
 }

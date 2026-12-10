@@ -45,6 +45,7 @@ var (
 	_ fwksched.Filter                = &GroupScheduler{}
 	_ fwkrh.PreRequest               = &GroupScheduler{}
 	_ fwkrh.ResponseBodyProcessor    = &GroupScheduler{}
+	_ fwkrh.RequestAbandoned         = &GroupScheduler{}
 )
 
 type GroupScheduler struct {
@@ -55,7 +56,8 @@ type GroupScheduler struct {
 	pods     map[fwkdl.ID]*pod
 	sessions map[string]*session
 	// runningRequests is keyed by request id.
-	runningRequests map[string]runningRequest
+	runningRequests map[string]*runningRequest
+	numDispatches   uint64
 
 	warnRequestWithoutTokens sync.Once
 }
@@ -76,7 +78,7 @@ func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkp
 		cfg:             cfg,
 		pods:            map[fwkdl.ID]*pod{},
 		sessions:        map[string]*session{},
-		runningRequests: map[string]runningRequest{},
+		runningRequests: map[string]*runningRequest{},
 	}, nil
 }
 

@@ -52,8 +52,9 @@ type admissionStep struct {
 	outputTokens int
 }
 
-// TestAdmission runs on one pod with 4-token blocks and a 400-token CPU tier:
-// a seat budget of 95 blocks.
+// TestAdmission runs on one pod with 4-token blocks and a 400-token CPU tier, a
+// seat budget of 95 blocks, and a GPU space large enough never to hold a
+// request back.
 func TestAdmission(t *testing.T) {
 	queued := func(id, agent string, tokens []uint32, arrived int) queuedRequest {
 		return queuedRequest{id: id, agent: agent, thread: agent, tokens: tokens, arrived: arrived}
@@ -68,10 +69,10 @@ func TestAdmission(t *testing.T) {
 		wantSeatedBlocks int
 	}{
 		{
-			name: "admitted_session_goes_before_an_older_waiting_one",
+			name: "older_waiting_session_that_does_not_fit_lets_admitted_ones_go",
 			steps: []admissionStep{
 				pick("A1", queued("A1", "A", tokenRange(1, 16), 0)),
-				pick("A2", queued("B1", "B", tokenRange(301, 316), 1), queued("A2", "A", tokenRange(1, 20), 2)),
+				pick("A2", queued("B1", "B", tokenRange(301, 700), 1), queued("A2", "A", tokenRange(1, 20), 2)),
 			},
 			wantSeatedBlocks: 5,
 		},
@@ -127,7 +128,7 @@ func TestAdmission(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400}`)
+			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400,"gpuSpaceTokens":40000}`)
 			ep := newTestEndpoint("p1", bylabel.RoleDecode, nil)
 			require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 			start := time.Now()
@@ -140,35 +141,43 @@ func TestAdmission(t *testing.T) {
 					g.ResponseBody(t.Context(), request, response, nil)
 					continue
 				}
-				queues := make([]flowcontrol.FlowQueueAccessor, 0, len(s.heads))
-				for _, h := range s.heads {
-					request := newTestRequest(t, g, h.id, h.agent, h.thread, h.tokens)
-					queues = append(queues, &mocks.MockFlowQueueAccessor{
-						LenV: 1,
-						PeekV: &mocks.MockQueueItemAccessor{
-							EnqueueTimeV:     start.Add(time.Duration(h.arrived) * time.Second),
-							OriginalRequestV: &mocks.MockFlowControlRequest{InferenceRequestV: request},
-						},
-					})
-				}
-				band := &mocks.MockPriorityBandAccessor{IterateQueuesFunc: func(callback func(flowcontrol.FlowQueueAccessor) bool) {
-					for _, q := range queues {
-						if !callback(q) {
-							return
-						}
-					}
-				}}
-				picked, err := g.Pick(t.Context(), band)
-				require.NoError(t, err)
-				got := ""
-				for j, q := range queues {
-					if q == picked {
-						got = s.heads[j].id
-					}
-				}
+				got := pickOnce(t, g, start, s.heads)
 				require.Equal(t, s.want, got, "step %d", i)
 			}
-			require.Equal(t, tt.wantSeatedBlocks, g.pods[ep.GetMetadata().ID].seatedSpace.numBlocksUsedBySeatedThreads())
+			require.Equal(t, tt.wantSeatedBlocks, g.pods[ep.GetMetadata().ID].seatedSpace.numBlocksUsed())
 		})
 	}
+}
+
+// pickOnce runs Pick over a band whose queue heads are the given requests, each
+// arrived at second arrived after start, and returns the id of the request
+// whose queue Pick chose, or "" when it chose none.
+func pickOnce(t *testing.T, g *GroupScheduler, start time.Time, heads []queuedRequest) string {
+	t.Helper()
+	queues := make([]flowcontrol.FlowQueueAccessor, 0, len(heads))
+	for _, h := range heads {
+		request := newTestRequest(t, g, h.id, h.agent, h.thread, h.tokens)
+		queues = append(queues, &mocks.MockFlowQueueAccessor{
+			LenV: 1,
+			PeekV: &mocks.MockQueueItemAccessor{
+				EnqueueTimeV:     start.Add(time.Duration(h.arrived) * time.Second),
+				OriginalRequestV: &mocks.MockFlowControlRequest{InferenceRequestV: request},
+			},
+		})
+	}
+	band := &mocks.MockPriorityBandAccessor{IterateQueuesFunc: func(callback func(flowcontrol.FlowQueueAccessor) bool) {
+		for _, q := range queues {
+			if !callback(q) {
+				return
+			}
+		}
+	}}
+	picked, err := g.Pick(t.Context(), band)
+	require.NoError(t, err)
+	for i, q := range queues {
+		if q == picked {
+			return heads[i].id
+		}
+	}
+	return ""
 }

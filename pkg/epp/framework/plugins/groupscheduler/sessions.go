@@ -30,7 +30,11 @@ import (
 
 // session is one agent conversation: the requests that carry one agent id.
 type session struct {
-	threads map[string]*thread
+	threads            map[string]*thread
+	numRunningRequests int
+	// lastDispatchNumber numbers the session's last dispatched request among
+	// all dispatches, zero before its first.
+	lastDispatchNumber uint64
 }
 
 // isAdmitted reports whether the session holds a seat. It is admitted when its
@@ -62,10 +66,15 @@ type thread struct {
 	blocksOnSeat [][]prefixhash.BlockHash
 }
 
-// runningRequest is a request sent to a pod that has not ended yet.
+// runningRequest is a dispatched request that has not ended yet.
 type runningRequest struct {
-	thread *thread
-	pod    fwkdl.ID
+	session *session
+	thread  *thread
+	// pod is where the request runs and counts in the GPU space: its thread's
+	// seat, or the pod it was sent to instead; nil when it runs on no pod the
+	// scheduler knows.
+	pod     *pod
+	prompts [][]prefixhash.BlockHash
 }
 
 // Consumes declares the agent and thread ids as required, so configuration
@@ -106,9 +115,9 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 	return s, t
 }
 
-// PreRequest records a request as running on the pod it is sent to, and adds
-// its prompt blocks to that pod's cache: the pod now holds them, whether or not
-// it is the thread's seat. A request the group does not track is skipped.
+// PreRequest adds a request's prompt blocks to the cache of the pod it is sent
+// to, which now holds them, and moves the request's GPU space there when the
+// pod is not its thread's seat. A request the group does not track is skipped.
 func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	target := result.PrimaryEndpoint()
 	if request == nil || target == nil || target.GetMetadata() == nil {
@@ -120,16 +129,14 @@ func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.Inferen
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	_, t := g.findOrCreateThread(request)
-	if t == nil {
-		return nil
-	}
-	id := target.GetMetadata().ID
-	if p := g.pods[id]; p != nil {
+	p := g.pods[target.GetMetadata().ID]
+	if p != nil {
 		g.resizeCacheToCPUTier(p)
 		addPromptsToCache(p.cache, blocks.prompts)
 	}
-	g.runningRequests[request.RequestID] = runningRequest{thread: t, pod: id}
+	if r := g.runningRequests[request.RequestID]; r != nil {
+		r.runOn(p)
+	}
 	return nil
 }
 
@@ -142,10 +149,18 @@ func (g *GroupScheduler) ResponseBody(_ context.Context, request *fwksched.Infer
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	r, ok := g.runningRequests[request.RequestID]
-	if !ok {
+	if r := g.endRunning(request.RequestID); r != nil {
+		r.thread.lastResponseTokens = response.Usage.CompletionTokens
+	}
+}
+
+// RequestAbandoned ends a request that leaves before it is sent to a pod, as
+// when no endpoint is left for it after flow control dispatched it.
+func (g *GroupScheduler) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil {
 		return
 	}
-	delete(g.runningRequests, request.RequestID)
-	r.thread.lastResponseTokens = response.Usage.CompletionTokens
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.endRunning(request.RequestID)
 }

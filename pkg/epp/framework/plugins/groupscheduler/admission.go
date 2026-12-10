@@ -28,8 +28,9 @@ import (
 // queueHead is the head request of one flow-control queue, which holds the
 // requests of one session in arrival order.
 type queueHead struct {
-	queue    flowcontrol.FlowQueueAccessor
-	enqueued time.Time
+	queue     flowcontrol.FlowQueueAccessor
+	requestID string
+	enqueued  time.Time
 	// tracked is false for a request that carries no prompt token ids; the
 	// group neither admits nor counts it.
 	tracked bool
@@ -41,48 +42,54 @@ type queueHead struct {
 // NewState returns no per-band state: the group keeps its state in the plugin.
 func (g *GroupScheduler) NewState(context.Context) any { return nil }
 
-// Pick chooses the queue whose head request is dispatched next. The head of an
-// admitted session, or a request the group does not track, goes first, oldest
-// first. Otherwise the waiting session that joined the admission queue first,
-// when its oldest waiting request arrived, is seated where it fits best and
-// its head goes. When it fits nowhere, nothing goes, and no session behind it
-// is tried.
+// Pick chooses the queue whose head request is dispatched next. First the
+// waiting session that joined the admission queue first, when its oldest
+// waiting request arrived, is seated where it fits best; when it fits nowhere
+// it keeps waiting, and no session behind it is tried. Then the next request of
+// the admitted sessions under their in-flight cap is chosen by nextToServe. A
+// request the group does not track goes before it when older.
 func (g *GroupScheduler) Pick(_ context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
 		return nil, nil //nolint:nilnil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	var ready, waiting *queueHead
+	var untracked, waiting *queueHead
+	var admitted []*queueHead
 	band.IterateQueues(func(queue flowcontrol.FlowQueueAccessor) bool {
 		head := g.queueHeadOf(queue)
 		switch {
 		case head == nil:
-		case !head.tracked || head.session.isAdmitted():
-			if ready == nil || head.enqueued.Before(ready.enqueued) {
-				ready = head
+		case !head.tracked:
+			if untracked == nil || head.enqueued.Before(untracked.enqueued) {
+				untracked = head
+			}
+		case head.session.isAdmitted():
+			if head.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
+				admitted = append(admitted, head)
 			}
 		case waiting == nil || head.enqueued.Before(waiting.enqueued):
 			waiting = head
 		}
 		return true
 	})
-	switch {
-	case ready != nil:
-		if ready.tracked {
-			if ready.thread.seat == nil {
-				// A new or unseated thread of an admitted session is seated even
-				// over budget: seated sessions come before waiting ones.
-				g.seatOnBestPod(ready.thread, ready.blocks, true)
-			}
-			g.chargeSeat(ready.thread, ready.blocks)
-		}
-		return ready.queue, nil
-	case waiting != nil && g.seatOnBestPod(waiting.thread, waiting.blocks, false):
+	if waiting != nil && g.seatOnBestPod(waiting.thread, waiting.blocks, false) {
+		// Charged when seated: its request may still wait for the GPU, and the
+		// next waiting session must see the space taken.
 		g.chargeSeat(waiting.thread, waiting.blocks)
-		return waiting.queue, nil
+		if waiting.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
+			admitted = append(admitted, waiting)
+		}
 	}
-	return nil, nil //nolint:nilnil
+	next := g.nextToServe(admitted)
+	if untracked != nil && (next == nil || untracked.enqueued.Before(next.enqueued)) {
+		return untracked.queue, nil
+	}
+	if next == nil {
+		return nil, nil //nolint:nilnil
+	}
+	g.startRunning(next)
+	return next.queue, nil
 }
 
 // queueHeadOf returns the queue's head request, or nil when the queue is
@@ -99,7 +106,7 @@ func (g *GroupScheduler) queueHeadOf(queue flowcontrol.FlowQueueAccessor) *queue
 	if request == nil {
 		return nil
 	}
-	head := &queueHead{queue: queue, enqueued: item.EnqueueTime()}
+	head := &queueHead{queue: queue, requestID: request.RequestID, enqueued: item.EnqueueTime()}
 	blocks, ok := fwksched.ReadRequestAttribute[promptBlocks](request, promptBlocksKey)
 	if !ok {
 		return head

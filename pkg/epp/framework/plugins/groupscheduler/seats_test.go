@@ -245,7 +245,7 @@ func TestPlacement(t *testing.T) {
 				for _, st := range threads {
 					th := &thread{seat: p, lastResponseTokens: st.lastResponseTokens, blocksOnSeat: blocksOf(st.tokens).prompts}
 					p.seatedThreads[th] = struct{}{}
-					p.seatedSpace.replaceThreadBlocks(nil, th.blocksOnSeat)
+					p.seatedSpace.replacePrompts(nil, th.blocksOnSeat)
 				}
 			}
 			th := &thread{}
@@ -267,7 +267,7 @@ type seatOp struct {
 	release bool
 }
 
-func TestSeatedSpace(t *testing.T) {
+func TestBlockSpace(t *testing.T) {
 	type blocks = []prefixhash.BlockHash
 	tests := []struct {
 		name string
@@ -305,18 +305,18 @@ func TestSeatedSpace(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			space := newSeatedSpace()
+			space := newBlockSpace()
 			threads := map[int][][]prefixhash.BlockHash{}
 			for _, op := range tt.ops {
 				if op.release {
-					space.releaseThreadBlocks(threads[op.thread])
+					space.releasePrompts(threads[op.thread])
 					delete(threads, op.thread)
 					continue
 				}
-				space.replaceThreadBlocks(threads[op.thread], op.prompts)
+				space.replacePrompts(threads[op.thread], op.prompts)
 				threads[op.thread] = op.prompts
 			}
-			require.Equal(t, tt.want, space.numSeatedThreadsUsingBlock)
+			require.Equal(t, tt.want, space.numPromptsUsingBlock)
 		})
 	}
 }

@@ -18,6 +18,7 @@ package groupscheduler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -28,6 +29,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 // lifecycleStep is one hook call: PreRequest when sentTo names a pod,
@@ -71,6 +73,8 @@ func sentToPod(name string) *fwksched.SchedulingResult {
 	}
 }
 
+// TestRequestLifecycle sends each request through Pick, then PreRequest to the
+// named pod, on pods whose spaces never hold a request back.
 func TestRequestLifecycle(t *testing.T) {
 	sent := func(request, agent, thread, pod string) lifecycleStep {
 		return lifecycleStep{request: request, agent: agent, thread: thread, sentTo: pod}
@@ -92,13 +96,13 @@ func TestRequestLifecycle(t *testing.T) {
 		{
 			name:             "non_final_call_keeps_request_running",
 			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), {request: "r1"}},
-			wantRunning:      map[string]string{"r1": "default/p1"},
+			wantRunning:      map[string]string{"r1": "p1"},
 			wantLastResponse: map[string]int{"A/A": 0},
 		},
 		{
 			name:             "request_without_agent_id_is_its_own_session",
 			steps:            []lifecycleStep{sent("r1", "", "", "p1")},
-			wantRunning:      map[string]string{"r1": "default/p1"},
+			wantRunning:      map[string]string{"r1": "p1"},
 			wantLastResponse: map[string]int{"r1/r1": 0},
 		},
 		{
@@ -110,35 +114,42 @@ func TestRequestLifecycle(t *testing.T) {
 			steps: []lifecycleStep{{request: "r1", agent: "A", thread: "A", untracked: true, sentTo: "p1"}, ended("r1", 300)},
 		},
 		{
-			name:             "two_threads_of_one_session",
-			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), sent("r2", "A", "A-sub1", "p2"), ended("r2", 50)},
-			wantRunning:      map[string]string{"r1": "default/p1"},
-			wantLastResponse: map[string]int{"A/A": 0, "A/A-sub1": 50},
+			name:             "request_sent_off_its_seat_runs_where_it_was_sent",
+			steps:            []lifecycleStep{sent("r1", "A", "A", "p1"), sent("r2", "A", "A-sub1", "p2"), ended("r1", 50)},
+			wantRunning:      map[string]string{"r2": "p2"},
+			wantLastResponse: map[string]int{"A/A": 50, "A/A-sub1": 0},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := newTestScheduler(t, "")
-			for _, s := range tt.steps {
+			g := newTestScheduler(t, `{"cpuTierSpaceTokens":40000,"gpuSpaceTokens":40000}`)
+			for _, name := range []string{"p1", "p2"} {
+				ep := newTestEndpoint(name, bylabel.RoleDecode, nil)
+				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+			}
+			start := time.Now()
+			for i, s := range tt.steps {
 				tokens := []uint32{1, 2, 3}
 				if s.untracked {
 					tokens = nil
 				}
-				request := newTestRequest(t, g, s.request, s.agent, s.thread, tokens)
 				if s.sentTo != "" {
+					head := queuedRequest{id: s.request, agent: s.agent, thread: s.thread, tokens: tokens, arrived: i}
+					require.Equal(t, s.request, pickOnce(t, g, start, []queuedRequest{head}), "step %d", i)
+					request := newTestRequest(t, g, s.request, s.agent, s.thread, tokens)
 					require.NoError(t, g.PreRequest(t.Context(), request, sentToPod(s.sentTo)))
 					continue
 				}
 				response := &fwkrh.Response{EndOfStream: s.endOfStream}
 				response.Usage.CompletionTokens = s.outputTokens
-				g.ResponseBody(t.Context(), request, response, nil)
+				g.ResponseBody(t.Context(), newTestRequest(t, g, s.request, s.agent, s.thread, tokens), response, nil)
 			}
 			var gotRunning map[string]string
 			for id, r := range g.runningRequests {
 				if gotRunning == nil {
 					gotRunning = map[string]string{}
 				}
-				gotRunning[id] = r.pod.String()
+				gotRunning[id] = r.pod.endpoint.GetMetadata().ID.Name
 			}
 			var gotLastResponse map[string]int
 			for agent, s := range g.sessions {

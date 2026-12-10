@@ -150,14 +150,10 @@ func (g *GroupScheduler) choosePod(blocks promptBlocks, accept func(podChoice) b
 	return best
 }
 
-// seatOnBestPod seats t on the best pod where it fits. With evenOverBudget a
-// thread that fits nowhere is seated on the best pod anyway; otherwise it stays
-// unseated. It reports whether t is seated. The caller holds g.mu.
-func (g *GroupScheduler) seatOnBestPod(t *thread, blocks promptBlocks, evenOverBudget bool) bool {
+// seatOnBestPod seats t on the best pod where it fits, and reports whether it
+// did. The caller holds g.mu.
+func (g *GroupScheduler) seatOnBestPod(t *thread, blocks promptBlocks) bool {
 	c := g.choosePod(blocks, podChoice.fits)
-	if c.pod == nil && evenOverBudget {
-		c = g.choosePod(blocks, func(podChoice) bool { return true })
-	}
 	if c.pod == nil {
 		return false
 	}

@@ -42,15 +42,19 @@ type queueHead struct {
 func (g *GroupScheduler) NewState(context.Context) any { return nil }
 
 // Pick chooses the queue whose head request is dispatched next. It first runs
-// the cleanup when due. Then a pod over its seat budget gives up one seat. Then the waiting session that joined
-// the admission queue first is seated where it fits best; when it fits
-// nowhere, one seat is given up for it if any may be, and it is tried again;
-// when it still fits nowhere it keeps waiting, and no session behind it is
-// tried. At most one seat is given up per pass. Then the next request of the
-// admitted sessions under their in-flight cap is chosen by nextToServe. A
-// request the group does not track goes before it when older. A call of a turn
-// that holds GPU space goes before all of them, without checks: its turn
-// already took its place, and its prefilled KV waits under a lease.
+// the cleanup when due. Then a pod over its seat budget gives up one seat. A
+// call of a turn that holds GPU space then goes, without checks: its turn
+// already took its place, and its prefilled KV waits under a lease. Otherwise
+// seats are given, each where it fits best, in this order: to the oldest new
+// thread of an admitted session within its quantum, since seated sessions come
+// before waiting ones; to the waiting session that joined the admission queue
+// first; and, when no session waits, to the oldest new thread of an admitted
+// session whose quantum is done. One that fits nowhere has a seat given up for
+// it if any may be, never one of its own session's, and is tried again; when
+// it still fits nowhere it keeps waiting, and the ones after it are not tried.
+// At most one seat is given up per pass. Then the next request of the admitted
+// sessions under their in-flight cap is chosen by nextToServe. A request the
+// group does not track goes before it when older.
 func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
 		return nil, nil //nolint:nilnil
@@ -92,22 +96,28 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 		g.startRunning(ofHeldTurn)
 		return ofHeldTurn.queue, nil
 	}
-	if waiting != nil {
-		seated := g.seatOnBestPod(waiting.thread, waiting.blocks, false)
-		if !seated && !gaveUpSeat && g.giveUpSeatForWaiter(waiting.blocks, now) {
-			seated = g.seatOnBestPod(waiting.thread, waiting.blocks, false)
+	newThread, newThreadOfDoneSession := g.oldestNewThreads(admitted)
+	if newThread != nil {
+		seated, gaveUp := g.seatWhereItFits(newThread, !gaveUpSeat, triggerNewThread, now)
+		gaveUpSeat = gaveUpSeat || gaveUp
+		if !seated {
+			waiting = nil
 		}
+	}
+	if waiting != nil {
+		seated, gaveUp := g.seatWhereItFits(waiting, !gaveUpSeat, triggerWaiting, now)
+		gaveUpSeat = gaveUpSeat || gaveUp
 		if seated {
 			numWaitingSessions--
 			g.metrics.admissions.Inc()
 			g.startQuantum(waiting.session)
-			// Charged when seated: its request may still wait for the GPU, and
-			// the next waiting session must see the space taken.
-			g.chargeSeat(waiting.thread, waiting.blocks)
 			if waiting.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
 				admitted = append(admitted, waiting)
 			}
 		}
+	}
+	if newThreadOfDoneSession != nil && numWaitingSessions == 0 && newThreadOfDoneSession.session.isAdmitted() {
+		g.seatWhereItFits(newThreadOfDoneSession, !gaveUpSeat, triggerNewThread, now)
 	}
 	g.metrics.waitingSessions.Set(float64(numWaitingSessions))
 	next := g.nextToServe(admitted)
@@ -119,6 +129,43 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	}
 	g.startRunning(next)
 	return next.queue, nil
+}
+
+// oldestNewThreads returns, among the heads of admitted sessions whose thread
+// has no seat, the oldest of a session within its quantum and the oldest of a
+// session whose quantum is done, or nil.
+func (g *GroupScheduler) oldestNewThreads(admitted []*queueHead) (withinQuantum, quantumDone *queueHead) {
+	for _, h := range admitted {
+		if h.thread.seat != nil {
+			continue
+		}
+		oldest := &withinQuantum
+		if g.quantumDone(h.session) {
+			oldest = &quantumDone
+		}
+		if *oldest == nil || h.enqueued.Before((*oldest).enqueued) {
+			*oldest = h
+		}
+	}
+	return withinQuantum, quantumDone
+}
+
+// seatWhereItFits seats h's thread on the best pod where it fits, and charges
+// its blocks there at once: its request may still wait for the GPU, and the
+// next thread to be seated must see the space taken. When it fits nowhere and
+// mayGiveUp, one seat is given up for it, never one of its own session's, and
+// it is tried again. It reports whether the thread is seated, and whether a
+// seat was given up. The caller holds g.mu.
+func (g *GroupScheduler) seatWhereItFits(h *queueHead, mayGiveUp bool, trigger string, now time.Time) (seated, gaveUp bool) {
+	seated = g.seatOnBestPod(h.thread, h.blocks)
+	if !seated && mayGiveUp {
+		gaveUp = g.giveUpSeatFor(h.blocks, h.session, trigger, now)
+		seated = gaveUp && g.seatOnBestPod(h.thread, h.blocks)
+	}
+	if seated {
+		g.chargeSeat(h.thread, h.blocks)
+	}
+	return seated, gaveUp
 }
 
 // joinedAdmissionQueueAt is when the head's session joined the admission

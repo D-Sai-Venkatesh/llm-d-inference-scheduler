@@ -175,14 +175,13 @@ type seatedTokens struct {
 func TestPlacement(t *testing.T) {
 	full := seatedTokens{tokens: tokenRange(201, 560)} // 90 blocks
 	tests := []struct {
-		name           string
-		params         string
-		metrics        map[string]*fwkdl.Metrics
-		cached         map[string][]uint32
-		seated         map[string][]seatedTokens
-		tokens         []uint32
-		evenOverBudget bool
-		want           string
+		name    string
+		params  string
+		metrics map[string]*fwkdl.Metrics
+		cached  map[string][]uint32
+		seated  map[string][]seatedTokens
+		tokens  []uint32
+		want    string
 	}{
 		{
 			// p1 is empty, so it would take any thread if its sizes were known.
@@ -221,13 +220,6 @@ func TestPlacement(t *testing.T) {
 			name:   "thread_that_fits_nowhere_stays_unseated",
 			seated: map[string][]seatedTokens{"p1": {full}, "p2": {{tokens: tokenRange(601, 960)}}},
 			tokens: tokenRange(1, 40),
-		},
-		{
-			name:           "even_over_budget_takes_the_best_pod",
-			seated:         map[string][]seatedTokens{"p1": {full}, "p2": {{tokens: tokenRange(601, 960)}}},
-			tokens:         tokenRange(1, 40),
-			evenOverBudget: true,
-			want:           "p1",
 		},
 		{
 			name:   "empty_pod_takes_an_oversized_thread",
@@ -282,7 +274,7 @@ func TestPlacement(t *testing.T) {
 				}
 			}
 			th := &thread{}
-			seated := g.seatOnBestPod(th, blocksOf(tt.tokens), tt.evenOverBudget)
+			seated := g.seatOnBestPod(th, blocksOf(tt.tokens))
 			got := ""
 			if th.seat != nil {
 				got = th.seat.endpoint.GetMetadata().ID.Name

@@ -29,13 +29,18 @@ seat back only when a waiting session needs the room.
   where it fits, by the fewest tokens the pod's cache does not hold, then the most free space, then
   the pod id. An empty pod takes any session; a pod that has not reported its sizes takes none. When
   the first waiting session fits nowhere, no session behind it is tried.
+- **New threads.** A new thread of an admitted session, such as a sub-agent, is seated the same way,
+  only where it fits. It goes before the waiting sessions while its session has not completed its
+  `quantum`, and after them once it has, so a session that keeps spawning threads cannot keep
+  others out. Until it is seated, its session's later requests wait behind it.
 - **Serving.** On each pod, only the first request in the serving order may go: when it fits in the
   GPU budget beside the requests running there, and the pod is below `maxNumSeqs`. A request that
   does not fit holds the pod, so a large context is never overtaken by small ones; with nothing
   running, any request goes. Across pods, the oldest of the requests that may go goes. A session
   has at most `maxInFlightRequestsPerSession` requests running.
-- **Giving seats back.** A seat goes only when room is needed: for the first waiting session, or
-  on a pod over its seat budget. At most one goes per dispatch decision: a thread with nothing
+- **Giving seats back.** A seat goes only when room is needed: for a new thread or the first waiting
+  session that fits nowhere, or on a pod over its seat budget. Never one of the asking session's own,
+  other than its idle threads. At most one goes per dispatch decision: a thread with nothing
   waiting or running for `idleSeconds` first, the longest idle; otherwise a session that has
   completed its `quantum` of requests since it was seated, the longest seated, which leaves as a
   whole. A session that loses its last seat, this way or because its pod is removed, joins the
@@ -150,7 +155,7 @@ Metrics carry the `plugin` label, the plugin's instance name; the per-pod gauges
 | `llm_d_epp_group_scheduler_admitted_sessions` | Gauge | | Sessions holding at least one seat. |
 | `llm_d_epp_group_scheduler_waiting_sessions` | Gauge | | Sessions with a request waiting for a seat. |
 | `llm_d_epp_group_scheduler_admissions_total` | Counter | | Sessions seated from the admission queue. |
-| `llm_d_epp_group_scheduler_seats_given_up_total` | Counter | `victim`, `trigger` | Seats given up: `victim` is `idle_thread` or `quantum_done`; `trigger` is `waiting_session` or `over_budget`. |
+| `llm_d_epp_group_scheduler_seats_given_up_total` | Counter | `victim`, `trigger` | Seats given up: `victim` is `idle_thread` or `quantum_done`; `trigger` is `new_thread`, `waiting_session` or `over_budget`. |
 | `llm_d_epp_group_scheduler_untracked_requests_total` | Counter | | Requests that carry no prompt token ids. |
 | `llm_d_epp_group_scheduler_reaped_requests_total` | Counter | | Requests taken as lost. It stays at zero unless an end goes unseen. |
 | `llm_d_epp_group_scheduler_off_seat_requests_total` | Counter | | Requests sent to a pod other than their seat, which signals a configuration where another plugin chooses the pod. |

@@ -41,21 +41,15 @@ var servingOrders = map[string]func(a, b *queueHead) bool{
 // nil. On each pod only the first request in the serving order may go, and
 // only when it fits on the pod's GPU: one that does not fit holds the pod, so
 // that a large context is not overtaken by small ones. Across pods, the oldest
-// of the requests that may go goes. A new thread of an admitted session is
-// seated first, even over budget, since seated sessions come before waiting
-// ones. The caller holds g.mu.
+// of the requests that may go goes. A thread without a seat waits for one,
+// including the threads of a session that gave up its seats in this pass. The
+// caller holds g.mu.
 func (g *GroupScheduler) nextToServe(admitted []*queueHead) *queueHead {
 	goesBefore := servingOrders[g.cfg.ServingOrder]
 	firstOnPod := map[*pod]*queueHead{}
 	for _, h := range admitted {
-		if !h.session.isAdmitted() {
-			continue // it gave up its seats in this pass
-		}
-		if h.thread.seat == nil && g.seatOnBestPod(h.thread, h.blocks, true) {
-			g.chargeSeat(h.thread, h.blocks)
-		}
 		if h.thread.seat == nil {
-			continue // no decode pod is known
+			continue
 		}
 		if first := firstOnPod[h.thread.seat]; first == nil || goesBefore(h, first) {
 			firstOnPod[h.thread.seat] = h

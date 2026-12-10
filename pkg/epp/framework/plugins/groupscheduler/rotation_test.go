@@ -122,7 +122,7 @@ func TestRotation(t *testing.T) {
 			wantSeatedBlocks: 20,
 		},
 		{
-			name: "pod_over_budget_gives_up_a_seat",
+			name: "new_thread_that_fits_nowhere_has_a_seat_given_up_for_it",
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
 				pick(2, "A2", queued("A2", "A", tokenRange(1, 200), 2)), ended(3, "A2"),
@@ -131,6 +131,83 @@ func TestRotation(t *testing.T) {
 				pick(6, ""),
 			},
 			wantSeatedBlocks: 50,
+		},
+		{
+			name: "new_thread_goes_before_a_waiting_session",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
+				pick(2, "A2", queued("A2", "A", tokenRange(1, 200), 2)), ended(3, "A2"),
+				pick(4, "B1", queued("B1", "B", tokenRange(301, 460), 4)),
+				pick(5, "B-sub1", queued("W1", "W", tokenRange(701, 900), 4),
+					queuedRequest{id: "B-sub1", agent: "B", thread: "B-sub", tokens: tokenRange(601, 640), arrived: 5}),
+			},
+			wantSeatedBlocks: 50,
+		},
+		{
+			name: "one_seat_is_given_up_per_pass_for_a_new_thread_and_a_waiting_session",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 100), 0)), ended(1, "A1"),
+				pick(2, "A2", queued("A2", "A", tokenRange(1, 100), 2)), ended(3, "A2"),
+				pick(4, "C1", queued("C1", "C", tokenRange(201, 300), 4)), ended(5, "C1"),
+				pick(6, "C2", queued("C2", "C", tokenRange(201, 300), 6)), ended(7, "C2"),
+				pick(8, "B1", queued("B1", "B", tokenRange(301, 460), 8)),
+				pick(9, "B-sub1", queued("W1", "W", tokenRange(701, 800), 9),
+					queuedRequest{id: "B-sub1", agent: "B", thread: "B-sub", tokens: tokenRange(601, 640), arrived: 9}),
+			},
+			wantSeatedBlocks: 75,
+		},
+		{
+			name: "waiting_session_waits_behind_a_new_thread_that_fits_nowhere",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", big, 0)),
+				pick(1, "", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(601, 680), arrived: 1},
+					queued("W1", "W", tokenRange(701, 716), 1)),
+			},
+			wantSeatedBlocks: 90,
+		},
+		{
+			name: "new_thread_of_a_quantum_done_session_waits_behind_a_waiting_session",
+			steps: append(quantumDone[:4:4], pick(4, "W1",
+				queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(601, 640), arrived: 4},
+				queued("W1", "W", waiter, 4))),
+			wantSeatedBlocks: 10,
+		},
+		{
+			// The over-budget pass gives up I's seat, so none is given up for W.
+			name: "new_thread_of_a_quantum_done_session_takes_no_room_while_a_session_waits",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 40), 0)), ended(1, "A1"),
+				pick(2, "A2", queued("A2", "A", tokenRange(1, 40), 2)), ended(3, "A2"),
+				pick(4, "A3", queued("A3", "A", tokenRange(1, 40), 4)),
+				pick(5, "I1", queued("I1", "I", tokenRange(901, 1180), 5)),
+				{at: 6, ended: "I1", outputTokens: 80},
+				pick(30, "", queued("W1", "W", tokenRange(1201, 1560), 20),
+					queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(601, 616), arrived: 21}),
+			},
+			wantSeatedBlocks: 10,
+		},
+		{
+			name: "new_thread_never_takes_its_own_sessions_seats",
+			steps: append(quantumDone[:4:4], pick(4, "",
+				queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(601, 640), arrived: 4})),
+			wantSeatedBlocks: 90,
+		},
+		{
+			name: "idle_thread_of_its_own_session_may_go_for_a_new_thread",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
+				pick(30, "A-sub1", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(601, 640), arrived: 30}),
+			},
+			wantSeatedBlocks: 10,
+		},
+		{
+			name: "younger_new_thread_waits_behind_the_oldest",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 320), 0)),
+				pick(2, "", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub1", tokens: tokenRange(601, 680), arrived: 1},
+					queuedRequest{id: "A-sub2", agent: "A", thread: "A-sub2", tokens: tokenRange(801, 816), arrived: 2}),
+			},
+			wantSeatedBlocks: 80,
 		},
 		{
 			name: "growth_puts_a_pod_over_budget",

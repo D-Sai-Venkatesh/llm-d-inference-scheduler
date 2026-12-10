@@ -60,11 +60,20 @@ func TestMetrics(t *testing.T) {
 			name: "idle_seat_given_up_on_an_over_budget_pod_is_counted",
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), {at: 1, ended: "A1"},
-				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)),
-				pick(3, "B-sub1", queuedRequest{id: "B-sub1", agent: "B", thread: "B-sub", tokens: tokenRange(601, 640), arrived: 3}),
+				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)), {at: 3, ended: "B1", outputTokens: 40},
 				pick(30, ""),
 			},
 			wantCounters: map[string]float64{"admissions": 2, "given_up/idle_thread/over_budget": 1},
+		},
+		{
+			name:   "seat_given_up_for_a_new_thread_is_counted",
+			params: `"quantum":1`,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), {at: 1, ended: "A1"},
+				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)),
+				pick(3, "B-sub1", queuedRequest{id: "B-sub1", agent: "B", thread: "B-sub", tokens: tokenRange(601, 640), arrived: 3}),
+			},
+			wantCounters: map[string]float64{"admissions": 2, "given_up/quantum_done/new_thread": 1},
 		},
 		{
 			name:         "request_without_tokens_is_counted",
@@ -135,7 +144,7 @@ func TestMetrics(t *testing.T) {
 				"expired_holds": testutil.ToFloat64(m.expiredHolds),
 			}
 			for _, victim := range []string{victimIdleThread, victimQuantumDone} {
-				for _, trigger := range []string{triggerWaiting, triggerOverBudget} {
+				for _, trigger := range []string{triggerWaiting, triggerNewThread, triggerOverBudget} {
 					counters["given_up/"+victim+"/"+trigger] = testutil.ToFloat64(m.seatsGivenUp.WithLabelValues(victim, trigger))
 				}
 			}

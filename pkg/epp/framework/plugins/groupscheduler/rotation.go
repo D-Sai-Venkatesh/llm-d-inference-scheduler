@@ -45,17 +45,17 @@ type victim struct {
 }
 
 // chooseVictim returns the seat to give up on pod p: the idle thread seated
-// there that has been idle the longest; else, of the sessions whose quantum is
-// done and that have a thread seated there, the one seated the longest. It
-// reports false when no seat on p may be given up.
-func (g *GroupScheduler) chooseVictim(p *pod, now time.Time) (victim, bool) {
+// there that has been idle the longest; else, of the sessions other than
+// protected whose quantum is done and that have a thread seated there, the one
+// seated the longest. It reports false when no seat on p may be given up.
+func (g *GroupScheduler) chooseVictim(p *pod, protected *session, now time.Time) (victim, bool) {
 	var idle *thread
 	var done *session
 	for t := range p.seatedThreads {
 		if g.isIdle(t, now) && (idle == nil || t.lastActivityAt.Before(idle.lastActivityAt)) {
 			idle = t
 		}
-		if s := t.session; g.quantumDone(s) && (done == nil || s.seatingNumber < done.seatingNumber) {
+		if s := t.session; s != protected && g.quantumDone(s) && (done == nil || s.seatingNumber < done.seatingNumber) {
 			done = s
 		}
 	}
@@ -110,7 +110,7 @@ func (g *GroupScheduler) giveUpSeatOnOverBudgetPod(now time.Time) bool {
 		if !g.isOverBudget(p) {
 			continue
 		}
-		if v, ok := g.chooseVictim(p, now); ok {
+		if v, ok := g.chooseVictim(p, nil, now); ok {
 			g.giveUp(v, now, triggerOverBudget)
 			return true
 		}
@@ -118,20 +118,20 @@ func (g *GroupScheduler) giveUpSeatOnOverBudgetPod(now time.Time) bool {
 	return false
 }
 
-// giveUpSeatForWaiter gives up one seat for a waiting session that fits
-// nowhere, on the best pod for it that has a seat to give up, and reports
-// whether it did.
-func (g *GroupScheduler) giveUpSeatForWaiter(blocks promptBlocks, now time.Time) bool {
+// giveUpSeatFor gives up one seat for a thread with these blocks that fits
+// nowhere, on the best pod for it that has a seat to give up other than
+// protected's, and reports whether it did. Room is needed for trigger.
+func (g *GroupScheduler) giveUpSeatFor(blocks promptBlocks, protected *session, trigger string, now time.Time) bool {
 	hasVictim := func(c podChoice) bool {
-		_, ok := g.chooseVictim(c.pod, now)
+		_, ok := g.chooseVictim(c.pod, protected, now)
 		return ok
 	}
 	c := g.choosePod(blocks, hasVictim)
 	if c.pod == nil {
 		return false
 	}
-	v, _ := g.chooseVictim(c.pod, now)
-	g.giveUp(v, now, triggerWaiting)
+	v, _ := g.chooseVictim(c.pod, protected, now)
+	g.giveUp(v, now, trigger)
 	return true
 }
 

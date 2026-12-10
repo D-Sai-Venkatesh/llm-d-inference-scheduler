@@ -28,6 +28,7 @@ const (
 	victimIdleThread    = "idle_thread"
 	victimQuantumDone   = "quantum_done"
 	triggerWaiting      = "waiting_session"
+	triggerNewThread    = "new_thread"
 	triggerOverBudget   = "over_budget"
 	metricNamePrefix    = "group_scheduler_"
 	metricPluginLabel   = "plugin"

@@ -97,12 +97,12 @@ func TestAdmission(t *testing.T) {
 			wantSeatedBlocks: 95,
 		},
 		{
-			name: "new_thread_of_an_admitted_session_is_seated_over_budget",
+			name: "new_thread_of_an_admitted_session_waits_until_it_fits",
 			steps: []admissionStep{
 				pick("A1", queued("A1", "A", tokenRange(1, 360), 0)),
-				pick("A-sub1", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(501, 540), arrived: 1}),
+				pick("", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(501, 540), arrived: 1}),
 			},
-			wantSeatedBlocks: 100,
+			wantSeatedBlocks: 90,
 		},
 		{
 			name:  "nothing_queued",

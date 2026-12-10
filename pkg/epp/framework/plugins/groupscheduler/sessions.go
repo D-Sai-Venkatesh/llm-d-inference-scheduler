@@ -154,6 +154,9 @@ func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.Inferen
 		addPromptsToCache(p.cache, blocks.prompts)
 	}
 	if r := g.runningRequests[request.RequestID]; r != nil {
+		if r.pod != nil && r.pod != p {
+			g.metrics.offSeatRequests.Inc()
+		}
 		r.runOn(p)
 	}
 	return nil

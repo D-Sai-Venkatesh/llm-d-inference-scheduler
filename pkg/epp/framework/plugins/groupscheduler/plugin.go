@@ -62,13 +62,15 @@ type GroupScheduler struct {
 	numSeatings     uint64
 	lastCleanupAt   time.Time
 	// now is the clock, settable in tests.
-	now func() time.Time
+	now     func() time.Time
+	metrics *metrics
 
 	warnRequestWithoutTokens sync.Once
 }
 
-// Factory builds a GroupScheduler from its parameters.
-func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+// Factory builds a GroupScheduler from its parameters, and registers its
+// metrics with the handle's registry.
+func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	cfg := defaultConfig()
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&cfg); err != nil {
@@ -78,14 +80,29 @@ func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkp
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("invalid parameters of the '%s' plugin: %w", PluginType, err)
 	}
-	return &GroupScheduler{
+	g := &GroupScheduler{
 		typedName:       fwkplugin.TypedName{Type: PluginType, Name: name},
 		cfg:             cfg,
 		pods:            map[fwkdl.ID]*pod{},
 		sessions:        map[string]*session{},
 		runningRequests: map[string]*runningRequest{},
 		now:             time.Now,
-	}, nil
+	}
+	instance := name
+	if instance == "" {
+		instance = PluginType
+	}
+	g.metrics = newMetrics(g, instance)
+	if handle != nil {
+		if reg := handle.Metrics(); reg != nil {
+			for _, c := range g.metrics.collectors() {
+				if err := reg.Register(c); err != nil {
+					return nil, fmt.Errorf("registering the metrics of the '%s' plugin: %w", PluginType, err)
+				}
+			}
+		}
+	}
+	return g, nil
 }
 
 func (g *GroupScheduler) TypedName() fwkplugin.TypedName {

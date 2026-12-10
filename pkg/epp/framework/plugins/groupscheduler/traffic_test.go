@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -132,4 +133,44 @@ func (tr *testTraffic) respond(id string, endOfStream bool, outputTokens int) {
 // abandon runs RequestAbandoned for the request.
 func (tr *testTraffic) abandon(id string) {
 	tr.g.RequestAbandoned(tr.t.Context(), tr.known(id))
+}
+
+// trafficStep happens at second at. It runs Pick over heads and expects the
+// queue of want, or none when want is empty. Instead, ended ends that
+// request's response with outputTokens, abandoned abandons it, arrives lets a
+// request arrive without reaching the head of its queue, sent sends that
+// request to the pod sentTo, and removePod removes that pod.
+type trafficStep struct {
+	at           int
+	heads        []queuedRequest
+	want         string
+	ended        string
+	outputTokens int
+	abandoned    string
+	arrives      *queuedRequest
+	sent         string
+	sentTo       string
+	removePod    string
+}
+
+// run plays the steps; eps holds the pods by name, for removePod.
+func (tr *testTraffic) run(steps []trafficStep, eps map[string]*fwkdl.ModelServer) {
+	tr.t.Helper()
+	for i, s := range steps {
+		tr.at(s.at)
+		switch {
+		case s.ended != "":
+			tr.respond(s.ended, true, s.outputTokens)
+		case s.abandoned != "":
+			tr.abandon(s.abandoned)
+		case s.arrives != nil:
+			tr.arrive(*s.arrives)
+		case s.sent != "":
+			tr.sendTo(s.sent, s.sentTo)
+		case s.removePod != "":
+			require.NoError(tr.t, tr.g.Extract(tr.t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: eps[s.removePod]}))
+		default:
+			require.Equal(tr.t, s.want, tr.pick(s.heads...), "step %d", i)
+		}
+	}
 }

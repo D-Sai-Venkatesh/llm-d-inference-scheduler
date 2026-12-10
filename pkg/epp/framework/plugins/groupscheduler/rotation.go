@@ -68,13 +68,15 @@ func (g *GroupScheduler) chooseVictim(p *pod, now time.Time) (victim, bool) {
 	return victim{}, false
 }
 
-// giveUp releases the victim's seats. A session that leaves its seats this
-// way, rotated out, leaves as a whole.
-func (g *GroupScheduler) giveUp(v victim, now time.Time) {
+// giveUp releases the victim's seats, room being needed for trigger. A session
+// that leaves its seats this way, rotated out, leaves as a whole.
+func (g *GroupScheduler) giveUp(v victim, now time.Time, trigger string) {
 	if v.thread != nil {
+		g.metrics.seatsGivenUp.WithLabelValues(victimIdleThread, trigger).Inc()
 		g.releaseSeat(v.thread, now)
 		return
 	}
+	g.metrics.seatsGivenUp.WithLabelValues(victimQuantumDone, trigger).Inc()
 	for _, t := range v.session.threads {
 		if t.seat != nil {
 			g.releaseSeat(t, now)
@@ -109,7 +111,7 @@ func (g *GroupScheduler) giveUpSeatOnOverBudgetPod(now time.Time) bool {
 			continue
 		}
 		if v, ok := g.chooseVictim(p, now); ok {
-			g.giveUp(v, now)
+			g.giveUp(v, now, triggerOverBudget)
 			return true
 		}
 	}
@@ -129,7 +131,7 @@ func (g *GroupScheduler) giveUpSeatForWaiter(blocks promptBlocks, now time.Time)
 		return false
 	}
 	v, _ := g.chooseVictim(c.pod, now)
-	g.giveUp(v, now)
+	g.giveUp(v, now, triggerWaiting)
 	return true
 }
 

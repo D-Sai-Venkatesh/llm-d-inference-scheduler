@@ -56,6 +56,7 @@ func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.In
 	}
 	tokens := carriedPromptTokens(request.Body)
 	if tokens == nil {
+		g.metrics.untrackedRequests.Inc()
 		g.warnRequestWithoutTokens.Do(func() {
 			log.FromContext(ctx).Info("A request carries no prompt token ids, so the group neither admits nor counts it; " +
 				"with a coordinator, set forward_prompt_token_ids and make the EPP trust it. " +

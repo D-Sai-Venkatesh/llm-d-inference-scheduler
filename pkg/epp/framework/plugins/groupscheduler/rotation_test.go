@@ -26,21 +26,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
-// rotationStep happens at second at. It runs Pick over heads and expects the
-// queue of want, or none when want is empty. Instead, ended ends that request's
-// response with outputTokens, abandoned abandons it, arrives lets a request arrive without
-// reaching the head of its queue, and removePod removes that pod.
-type rotationStep struct {
-	at           int
-	heads        []queuedRequest
-	want         string
-	ended        string
-	outputTokens int
-	abandoned    string
-	arrives      *queuedRequest
-	removePod    string
-}
-
 // TestRotation runs with 4-token blocks, a 400-token CPU tier, so a seat budget
 // of 95 blocks per pod, a GPU space that never holds a request back, a quantum
 // of 2 completed requests, and an idle time of 20 s.
@@ -48,13 +33,13 @@ func TestRotation(t *testing.T) {
 	queued := func(id, agent string, tokens []uint32, arrived int) queuedRequest {
 		return queuedRequest{id: id, agent: agent, thread: agent, tokens: tokens, arrived: arrived}
 	}
-	pick := func(at int, want string, heads ...queuedRequest) rotationStep {
-		return rotationStep{at: at, heads: heads, want: want}
+	pick := func(at int, want string, heads ...queuedRequest) trafficStep {
+		return trafficStep{at: at, heads: heads, want: want}
 	}
-	ended := func(at int, id string) rotationStep { return rotationStep{at: at, ended: id} }
+	ended := func(at int, id string) trafficStep { return trafficStep{at: at, ended: id} }
 	big := tokenRange(1, 360)      // 90 blocks
 	waiter := tokenRange(501, 540) // 10 blocks
-	quantumDone := []rotationStep{
+	quantumDone := []trafficStep{
 		pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 		pick(2, "A2", queued("A2", "A", big, 2)), ended(3, "A2"),
 	}
@@ -62,7 +47,7 @@ func TestRotation(t *testing.T) {
 		name             string
 		params           string
 		pods             int
-		steps            []rotationStep
+		steps            []trafficStep
 		wantSeatedBlocks int
 	}{
 		{
@@ -72,7 +57,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "session_short_of_its_quantum_keeps_its_seat",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 				pick(4, "", queued("W1", "W", waiter, 4)),
 			},
@@ -85,7 +70,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "idle_thread_goes_before_a_quantum_done_session",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)),
 				pick(1, "B1", queued("B1", "B", tokenRange(301, 460), 1)),
 				ended(2, "B1"),
@@ -98,7 +83,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "idle_time_counts_from_the_end_of_the_last_request",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)),
 				pick(20, "", queued("W1", "W", waiter, 20)),
 				ended(25, "A1"),
@@ -108,7 +93,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "thread_with_a_waiting_request_is_not_idle",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 				{at: 2, arrives: &queuedRequest{id: "A2", agent: "A", thread: "A", tokens: big, arrived: 2}},
 				pick(30, "", queued("W1", "W", waiter, 30)),
@@ -117,7 +102,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "abandoned_waiting_request_leaves_the_thread_idle",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 				{at: 2, arrives: &queuedRequest{id: "A2", agent: "A", thread: "A", tokens: big, arrived: 2}},
 				{at: 3, abandoned: "A2"},
@@ -128,7 +113,7 @@ func TestRotation(t *testing.T) {
 		{
 			name:   "rotated_session_rejoins_behind_a_session_already_waiting",
 			params: `"quantum":1,"maxInFlightRequestsPerSession":1`,
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 				pick(2, "A2", queued("A2", "A", big, 2)),
 				pick(6, "W1", queued("A3", "A", big, 3), queued("W1", "W", waiter, 4), queued("X1", "X", tokenRange(601, 640), 5)),
@@ -138,7 +123,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "pod_over_budget_gives_up_a_seat",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
 				pick(2, "A2", queued("A2", "A", tokenRange(1, 200), 2)), ended(3, "A2"),
 				pick(4, "B1", queued("B1", "B", tokenRange(301, 460), 4)),
@@ -149,7 +134,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "growth_puts_a_pod_over_budget",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
 				pick(2, "A2", queued("A2", "A", tokenRange(1, 200), 2)), ended(3, "A2"),
 				pick(4, "B1", queued("B1", "B", tokenRange(301, 460), 4)),
@@ -161,7 +146,7 @@ func TestRotation(t *testing.T) {
 		{
 			name:   "session_seated_the_longest_goes_first",
 			params: `"quantum":1`,
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
 				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)), ended(3, "B1"),
 				pick(4, "W1", queued("W1", "W", waiter, 4)),
@@ -170,7 +155,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name: "rotated_session_leaves_as_a_whole",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)),
 				pick(1, "A-sub1", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(301, 460), arrived: 1}),
 				ended(2, "A1"), ended(3, "A-sub1"),
@@ -186,7 +171,7 @@ func TestRotation(t *testing.T) {
 		{
 			name:   "re_seated_session_starts_a_new_quantum",
 			params: `"quantum":1`,
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 				pick(2, "W1", queued("W1", "W", waiter, 2)), ended(3, "W1"),
 				pick(4, "A2", queued("A2", "A", big, 4)),
@@ -197,7 +182,7 @@ func TestRotation(t *testing.T) {
 		{
 			name: "seat_is_given_up_on_the_best_pod_that_has_one_to_give",
 			pods: 2,
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)),
 				pick(1, "B1", queued("B1", "B", tokenRange(301, 660), 1)), ended(2, "B1"),
 				pick(3, "B2", queued("B2", "B", tokenRange(301, 660), 3)), ended(4, "B2"),
@@ -208,7 +193,7 @@ func TestRotation(t *testing.T) {
 		{
 			name: "session_of_a_removed_pod_rejoins_at_the_removal",
 			pods: 2,
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 16), 0)),
 				pick(1, "B1", queued("B1", "B", tokenRange(301, 316), 1)),
 				ended(2, "A1"), ended(2, "B1"),
@@ -230,22 +215,7 @@ func TestRotation(t *testing.T) {
 				eps[name] = newTestEndpoint(name, bylabel.RoleDecode, nil)
 				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: eps[name]}))
 			}
-			tr := newTestTraffic(t, g)
-			for i, s := range tt.steps {
-				tr.at(s.at)
-				switch {
-				case s.ended != "":
-					tr.respond(s.ended, true, s.outputTokens)
-				case s.abandoned != "":
-					tr.abandon(s.abandoned)
-				case s.arrives != nil:
-					tr.arrive(*s.arrives)
-				case s.removePod != "":
-					require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: eps[s.removePod]}))
-				default:
-					require.Equal(t, s.want, tr.pick(s.heads...), "step %d", i)
-				}
-			}
+			newTestTraffic(t, g).run(tt.steps, eps)
 			seated := 0
 			for _, p := range g.pods {
 				seated += p.seatedSpace.numBlocksUsed()

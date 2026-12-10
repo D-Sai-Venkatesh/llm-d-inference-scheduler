@@ -42,6 +42,7 @@ func (g *GroupScheduler) reapLostRequests(ctx context.Context, now time.Time) {
 	for id, r := range g.runningRequests {
 		if now.Sub(r.dispatchedAt).Seconds() >= g.cfg.RunningRequestTimeoutSeconds {
 			g.endRunning(id)
+			g.metrics.reapedRequests.Inc()
 			log.FromContext(ctx).Info("A request still counted as running after the running request timeout no longer counts",
 				"requestID", id)
 		}

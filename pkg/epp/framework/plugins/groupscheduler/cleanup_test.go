@@ -28,21 +28,20 @@ import (
 )
 
 // TestCleanup runs with a forget time of 1 h, a running request timeout of
-// 9300 s, and a cleanup every 60 s unless a row sets it. Each step happens at
-// second at, as in TestRotation.
+// 9300 s, and a cleanup every 60 s unless a row sets it.
 func TestCleanup(t *testing.T) {
 	queued := func(id, agent string, arrived int) queuedRequest {
 		return queuedRequest{id: id, agent: agent, thread: agent, tokens: tokenRange(1, 16), arrived: arrived}
 	}
-	pick := func(at int, want string, heads ...queuedRequest) rotationStep {
-		return rotationStep{at: at, heads: heads, want: want}
+	pick := func(at int, want string, heads ...queuedRequest) trafficStep {
+		return trafficStep{at: at, heads: heads, want: want}
 	}
-	ended := func(at int, id string) rotationStep { return rotationStep{at: at, ended: id} }
-	unseated := []rotationStep{pick(0, "A1", queued("A1", "A", 0)), ended(1, "A1"), {at: 2, removePod: "p1"}}
+	ended := func(at int, id string) trafficStep { return trafficStep{at: at, ended: id} }
+	unseated := []trafficStep{pick(0, "A1", queued("A1", "A", 0)), ended(1, "A1"), {at: 2, removePod: "p1"}}
 	tests := []struct {
 		name   string
 		params string
-		steps  []rotationStep
+		steps  []trafficStep
 		// wantThreads lists the remembered threads as session/thread.
 		wantThreads []string
 		// wantRunning lists the requests counted as running.
@@ -63,21 +62,21 @@ func TestCleanup(t *testing.T) {
 		},
 		{
 			name:          "seated_session_is_not_forgotten",
-			steps:         []rotationStep{pick(0, "A1", queued("A1", "A", 0)), ended(1, "A1"), pick(7200, "")},
+			steps:         []trafficStep{pick(0, "A1", queued("A1", "A", 0)), ended(1, "A1"), pick(7200, "")},
 			wantThreads:   []string{"A/A"},
 			wantCompleted: 1,
 		},
 		{
 			name: "session_with_a_waiting_request_is_not_forgotten",
 			steps: append(unseated[:3:3],
-				rotationStep{at: 3, arrives: &queuedRequest{id: "A2", agent: "A", thread: "A", tokens: tokenRange(1, 16), arrived: 3}},
+				trafficStep{at: 3, arrives: &queuedRequest{id: "A2", agent: "A", thread: "A", tokens: tokenRange(1, 16), arrived: 3}},
 				pick(7200, "")),
 			wantThreads:   []string{"A/A"},
 			wantCompleted: 1,
 		},
 		{
 			name: "thread_without_a_seat_is_forgotten_in_a_session_that_stays",
-			steps: []rotationStep{
+			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", 0)),
 				pick(1, "A-sub1", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(101, 116), arrived: 1}),
 				ended(2, "A-sub1"),
@@ -90,13 +89,13 @@ func TestCleanup(t *testing.T) {
 		},
 		{
 			name:  "request_running_past_the_timeout_stops_counting",
-			steps: []rotationStep{pick(0, "A1", queued("A1", "A", 0)), pick(9300, "")},
+			steps: []trafficStep{pick(0, "A1", queued("A1", "A", 0)), pick(9300, "")},
 			// The session stays: it is seated.
 			wantThreads: []string{"A/A"},
 		},
 		{
 			name:        "request_running_within_the_timeout_keeps_counting",
-			steps:       []rotationStep{pick(0, "A1", queued("A1", "A", 0)), pick(9000, "")},
+			steps:       []trafficStep{pick(0, "A1", queued("A1", "A", 0)), pick(9000, "")},
 			wantThreads: []string{"A/A"},
 			wantRunning: []string{"A1"},
 		},
@@ -120,20 +119,7 @@ func TestCleanup(t *testing.T) {
 				eps[name] = newTestEndpoint(name, bylabel.RoleDecode, nil)
 				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: eps[name]}))
 			}
-			tr := newTestTraffic(t, g)
-			for i, s := range tt.steps {
-				tr.at(s.at)
-				switch {
-				case s.ended != "":
-					tr.respond(s.ended, true, 0)
-				case s.arrives != nil:
-					tr.arrive(*s.arrives)
-				case s.removePod != "":
-					require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: eps[s.removePod]}))
-				default:
-					require.Equal(t, s.want, tr.pick(s.heads...), "step %d", i)
-				}
-			}
+			newTestTraffic(t, g).run(tt.steps, eps)
 			var threads, running []string
 			for agentID, s := range g.sessions {
 				for threadID := range s.threads {

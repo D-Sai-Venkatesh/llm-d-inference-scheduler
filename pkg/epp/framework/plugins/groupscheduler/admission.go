@@ -61,6 +61,7 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	gaveUpSeat := g.giveUpSeatOnOverBudgetPod(now)
 	var untracked, waiting *queueHead
 	var admitted []*queueHead
+	numWaitingSessions := 0
 	band.IterateQueues(func(queue flowcontrol.FlowQueueAccessor) bool {
 		head := g.queueHeadOf(queue)
 		switch {
@@ -73,8 +74,11 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 			if head.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
 				admitted = append(admitted, head)
 			}
-		case waiting == nil || head.joinedAdmissionQueueAt().Before(waiting.joinedAdmissionQueueAt()):
-			waiting = head
+		default:
+			numWaitingSessions++
+			if waiting == nil || head.joinedAdmissionQueueAt().Before(waiting.joinedAdmissionQueueAt()) {
+				waiting = head
+			}
 		}
 		return true
 	})
@@ -84,6 +88,8 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 			seated = g.seatOnBestPod(waiting.thread, waiting.blocks, false)
 		}
 		if seated {
+			numWaitingSessions--
+			g.metrics.admissions.Inc()
 			g.startQuantum(waiting.session)
 			// Charged when seated: its request may still wait for the GPU, and
 			// the next waiting session must see the space taken.
@@ -93,6 +99,7 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 			}
 		}
 	}
+	g.metrics.waitingSessions.Set(float64(numWaitingSessions))
 	next := g.nextToServe(admitted)
 	if untracked != nil && (next == nil || untracked.enqueued.Before(next.enqueued)) {
 		return untracked.queue, nil

@@ -114,6 +114,15 @@ func TestTurns(t *testing.T) {
 			check: func(t *testing.T, g *GroupScheduler) { require.Empty(t, g.heldTurns) },
 		},
 		{
+			name:  "call_joining_a_held_turn_takes_its_probes_blocks",
+			steps: with(trafficStep{at: 2, arrives: &decodeA}),
+			check: func(t *testing.T, g *GroupScheduler) {
+				blocks := g.waitingRequests["A-decode"].call.blocks
+				require.Equal(t, []int{48}, blocks.promptTokens)
+				require.Len(t, blocks.prompts[0], 12)
+			},
+		},
+		{
 			name: "call_of_another_thread_does_not_join_a_held_turn",
 			steps: with(pick(1, "", queuedRequest{id: "B-decode", agent: "B", thread: "B", tokens: b,
 				arrived: 1, turn: "A-turn", call: decodeCall})),

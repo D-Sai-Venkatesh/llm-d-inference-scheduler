@@ -106,8 +106,11 @@ type runningRequest struct {
 	// pod is where the request runs and counts in the GPU space: its thread's
 	// seat, or the pod it was sent to instead; nil when it runs on no pod the
 	// scheduler knows, or takes no space.
-	pod          *pod
+	pod *pod
+	// prompts are the request's prompt blocks, and promptTokens each prompt's
+	// length in tokens.
 	prompts      [][]prefixhash.BlockHash
+	promptTokens []int
 	dispatchedAt time.Time
 	// podChosen is set once PreRequest has seen the pod chosen for it. A
 	// request abandoned after that was refused by a PreRequest plugin, as the

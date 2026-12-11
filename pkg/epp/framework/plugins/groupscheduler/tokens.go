@@ -134,7 +134,8 @@ func (g *GroupScheduler) joinHeldTurn(request *fwksched.InferenceRequest, call t
 	}
 	h.numCallsInFlight++
 	h.lastActivityAt = g.now()
-	call.blocks.prompts, call.ofHeldTurn, call.seatedOnArrival = h.space.prompts, true, t.seat != nil
+	call.blocks = promptBlocks{prompts: h.space.prompts, promptTokens: h.space.promptTokens}
+	call.ofHeldTurn, call.seatedOnArrival = true, t.seat != nil
 	g.addWaiting(request, s, t, call)
 	return true
 }

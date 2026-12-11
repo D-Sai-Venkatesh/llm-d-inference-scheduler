@@ -31,9 +31,9 @@ seat back only when a waiting session needs the room or a pod outgrows its space
   space, then the pod id. An empty pod takes any session; a pod that has not reported its sizes
   takes none. A session that fits nowhere *claims* a pod, the one it is the least short of room on,
   and keeps it until it is seated there: seats are given up for it only on that pod, so it does not
-  scatter victims over the pods, and nothing else is seated there meanwhile, so smaller sessions do
-  not take the room freed for it. Those behind it are seated on the other pods; with one pod, or
-  every pod claimed, they wait.
+  scatter victims over the pods, and nothing behind it is seated there meanwhile, so smaller
+  sessions do not take the room freed for it. Those behind it are seated on the other pods; with one
+  pod, or every pod claimed, they wait. New threads that go before it may still be seated there.
 - **New threads.** A new thread of an admitted session, such as a sub-agent, is seated the same way,
   only where it fits, and claims a pod when it fits nowhere. It goes before the waiting sessions
   while its session has not completed its `quantum`, and after them once it has, so a session that

@@ -104,14 +104,14 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 // the one that joined the admission queue first first; and the new threads of
 // admitted sessions whose quantum is done, oldest first, so that a session that
 // keeps spawning threads cannot keep others out. Each is seated on the best pod
-// where it fits that no other thread has claimed, and its blocks are charged
-// there at once: its request may still wait for the GPU, and the next one to be
-// seated must see the space taken. One that fits on none keeps the pod it
-// claimed, or claims the unclaimed pod it is the least short of room on; when
-// every pod is claimed it waits. Seats are given up for it only there, so that
-// one large thread does not scatter victims over the pods, and no other thread
-// is seated there meanwhile, so that smaller ones do not take the room freed
-// for it. When mayGiveUp, one seat on its claimed pod is given up for the first
+// where it fits that no thread ahead of it has claimed, and its blocks are
+// charged there at once: its request may still wait for the GPU, and the next
+// one to be seated must see the space taken. One that fits on none keeps the pod
+// it claimed, unless one ahead of it claimed that pod in this pass, or claims the
+// unclaimed pod it is the least short of room on; when every pod is claimed it
+// waits. Seats are given up for it only there, so that one large thread does not
+// scatter victims over the pods, and no thread behind it is seated there
+// meanwhile, so that smaller ones do not take the room freed for it. When mayGiveUp, one seat on its claimed pod is given up for the first
 // that has one to give, by chooseVictim, never one of its own session's but its
 // idle threads, and it is tried again. A new thread whose session gave up its
 // seats in this pass is not seated: its session waits in the admission queue.
@@ -136,14 +136,12 @@ func (g *GroupScheduler) seatSeekers(admitted, waiting []*queueHead, mayGiveUp b
 	for _, h := range seekers {
 		seeking[h.thread] = true
 	}
-	claimedBy := map[*pod]*thread{}
-	for t, p := range g.claims {
-		if seeking[t] {
-			claimedBy[p] = t
-		} else {
+	for t := range g.claims {
+		if !seeking[t] {
 			delete(g.claims, t)
 		}
 	}
+	claimedBy := map[*pod]*thread{}
 	isWaiting := map[*queueHead]bool{}
 	for _, h := range waiting {
 		isWaiting[h] = true
@@ -153,6 +151,13 @@ func (g *GroupScheduler) seatSeekers(admitted, waiting []*queueHead, mayGiveUp b
 		s, t := h.session, h.thread
 		if t.seat != nil || (!isWaiting[h] && !s.isAdmitted()) {
 			continue
+		}
+		if p := g.claims[t]; p != nil {
+			if claimedBy[p] == nil {
+				claimedBy[p] = t
+			} else {
+				delete(g.claims, t)
+			}
 		}
 		wasAdmitted := s.isAdmitted()
 		open := func(p *pod) bool { return claimedBy[p] == nil || claimedBy[p] == t }

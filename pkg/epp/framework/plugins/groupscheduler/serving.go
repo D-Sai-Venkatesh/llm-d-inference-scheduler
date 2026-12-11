@@ -90,7 +90,8 @@ func (g *GroupScheduler) startRunning(requestID string, w *waitingRequest) {
 	s.numRunningRequests++
 	t.numRunningRequests++
 	t.lastActivityAt = now
-	r := &runningRequest{session: s, thread: t, kind: call.kind, turnKey: call.turnKey, prompts: call.blocks.prompts, dispatchedAt: now}
+	r := &runningRequest{session: s, thread: t, kind: call.kind, turnKey: call.turnKey,
+		prompts: call.blocks.prompts, promptTokens: call.blocks.promptTokens, dispatchedAt: now}
 	g.runningRequests[requestID] = r
 	if call.kind == prefillCall {
 		return

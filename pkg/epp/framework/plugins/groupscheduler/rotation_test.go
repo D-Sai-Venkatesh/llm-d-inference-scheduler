@@ -49,6 +49,12 @@ func TestRotation(t *testing.T) {
 		pick(4, "Yb1", queuedRequest{id: "Yb1", agent: "Y", thread: "Yb", tokens: tokenRange(2001, 2104), arrived: 4}),
 		sent(4, "Yb1", "p1"), ended(4, "Yb1"),
 	}
+	claimTraffic := []trafficStep{
+		pick(0, "X0", queued("X0", "X", tokenRange(1, 2400), 0)), sent(0, "X0", "p1"), ended(0, "X0"),
+		pick(1, "Y0", queued("Y0", "Y", tokenRange(100001, 102000), 1)), sent(1, "Y0", "p2"), ended(1, "Y0"),
+		pick(2, "S0", queued("S0", "S", tokenRange(200001, 200800), 2)), sent(2, "S0", "p2"), ended(2, "S0"),
+		pick(3, "", queued("W0", "W", tokenRange(300001, 301600), 3)),
+	}
 	quantumDone := []trafficStep{
 		pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 		pick(2, "A2", queued("A2", "A", big, 2)), ended(3, "A2"),
@@ -408,6 +414,30 @@ func TestRotation(t *testing.T) {
 			wantSeatedBlocks: 188,
 		},
 		{
+			// p1 holds X (600 blocks), p2 holds Y (500) and S (200), on 800-block
+			// budgets. W claims p1; S's new thread T, ahead of W, still fits there.
+			name:   "claim_does_not_close_its_pod_to_threads_ahead_of_its_claimer",
+			params: `"cpuTierSpaceTokens":4000,"cpuTierSpaceFraction":0.8`,
+			pods:   2,
+			steps: append(claimTraffic[:10:10],
+				pick(4, "T0", queued("W0", "W", tokenRange(300001, 301600), 3),
+					queuedRequest{id: "T0", agent: "S", thread: "T", tokens: tokenRange(400001, 400600), arrived: 4})),
+			wantSeatedBlocks: 1450,
+		},
+		{
+			name:   "claim_taken_by_a_thread_ahead_moves_to_another_pod",
+			params: `"cpuTierSpaceTokens":4000,"cpuTierSpaceFraction":0.8`,
+			pods:   2,
+			steps: append(claimTraffic[:10:10],
+				pick(4, "", queued("W0", "W", tokenRange(300001, 301600), 3),
+					queuedRequest{id: "T0", agent: "S", thread: "T", tokens: tokenRange(400001, 401000), arrived: 4})),
+			wantSeatedBlocks: 1300,
+			check: func(t *testing.T, g *GroupScheduler) {
+				require.Equal(t, g.pods[podID("p1")], g.claims[g.sessions["S"].threads["T"]], "T's claim")
+				require.Equal(t, g.pods[podID("p2")], g.claims[g.sessions["W"].threads["W"]], "W's claim")
+			},
+		},
+		{
 			name: "abandoned_waiter_releases_its_claim",
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)),
@@ -416,6 +446,7 @@ func TestRotation(t *testing.T) {
 				pick(4, "X1", queued("X1", "X", tokenRange(601, 616), 4)),
 			},
 			wantSeatedBlocks: 94,
+			check:            func(t *testing.T, g *GroupScheduler) { require.Empty(t, g.claims) },
 		},
 		{
 			name: "pod_reopens_once_its_claimer_is_seated",

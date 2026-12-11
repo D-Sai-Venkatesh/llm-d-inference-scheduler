@@ -39,6 +39,16 @@ func TestRotation(t *testing.T) {
 	ended := func(at int, id string) trafficStep { return trafficStep{at: at, ended: id} }
 	big := tokenRange(1, 360)      // 90 blocks
 	waiter := tokenRange(501, 540) // 10 blocks
+	sent := func(at int, id, pod string) trafficStep { return trafficStep{at: at, sent: id, sentTo: pod} }
+	x2, y2 := queued("X2", "X", tokenRange(1, 200), 5), queued("Y2", "Y", tokenRange(1001, 1168), 5)
+	protectTraffic := []trafficStep{
+		pick(0, "X1", queued("X1", "X", tokenRange(1, 120), 0)), sent(0, "X1", "p1"), ended(0, "X1"),
+		pick(1, "V1", queued("V1", "V", tokenRange(5001, 5360), 1)), sent(1, "V1", "p2"), ended(1, "V1"),
+		pick(2, "Y1", queued("Y1", "Y", tokenRange(1001, 1160), 2)), sent(2, "Y1", "p1"), ended(2, "Y1"),
+		pick(3, "Z1", queued("Z1", "Z", tokenRange(2001, 2100), 3)), sent(3, "Z1", "p1"), ended(3, "Z1"),
+		pick(4, "Yb1", queuedRequest{id: "Yb1", agent: "Y", thread: "Yb", tokens: tokenRange(2001, 2104), arrived: 4}),
+		sent(4, "Yb1", "p1"), ended(4, "Yb1"),
+	}
 	quantumDone := []trafficStep{
 		pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 		pick(2, "A2", queued("A2", "A", big, 2)), ended(3, "A2"),
@@ -378,6 +388,24 @@ func TestRotation(t *testing.T) {
 				pick(2, "", queued("W1", "W", tokenRange(701, 900), 2), queued("X1", "X", tokenRange(1001, 1120), 2)),
 			},
 			wantSeatedBlocks: 135,
+		},
+		{
+			// On p1, X's next request is the candidate and its write evicts Y's
+			// oldest blocks. Y has completed its quantum of 2 (Y1 and Yb1), so
+			// it is protected only while no session waits; W waits, claiming p2,
+			// where V is within its quantum.
+			name:             "quantum_done_session_is_not_protected_while_a_session_waits",
+			params:           `"cpuTierSpaceFraction":1`,
+			pods:             2,
+			steps:            append(protectTraffic[:15:15], pick(5, "X2", x2, y2, queued("W1", "W", tokenRange(7001, 7048), 5))),
+			wantSeatedBlocks: 206,
+		},
+		{
+			name:             "quantum_done_session_is_protected_while_nobody_waits",
+			params:           `"cpuTierSpaceFraction":1`,
+			pods:             2,
+			steps:            append(protectTraffic[:15:15], pick(5, "Y2", x2, y2)),
+			wantSeatedBlocks: 188,
 		},
 		{
 			name: "abandoned_waiter_releases_its_claim",

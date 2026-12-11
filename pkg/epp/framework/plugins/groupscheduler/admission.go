@@ -87,7 +87,7 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	}
 	admittedNow := g.seatSeekers(admitted, waiting, !gaveUpSeat, now)
 	g.metrics.waitingSessions.Set(float64(len(waiting) - len(admittedNow)))
-	next := g.nextToServe(append(admitted, admittedNow...))
+	next := g.nextToServe(append(admitted, admittedNow...), len(waiting) > len(admittedNow))
 	if untracked != nil && (next == nil || untracked.enqueued.Before(next.enqueued)) {
 		return untracked.queue, nil
 	}

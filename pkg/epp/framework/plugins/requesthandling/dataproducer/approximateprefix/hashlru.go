@@ -81,6 +81,18 @@ func (c *HashLRU) Resize(capacity int) {
 
 func (c *HashLRU) Len() int { return len(c.index) }
 
+// TailKeys returns up to n keys from the eviction end, the next eviction first,
+// passing over those skip reports. It does not move any key.
+func (c *HashLRU) TailKeys(n int, skip func(blockHash) bool) []blockHash {
+	keys := make([]blockHash, 0, min(max(n, 0), len(c.index)))
+	for i := c.tail; i != nodeNil && len(keys) < n; i = c.nodes[i].prev {
+		if key := c.nodes[i].key; skip == nil || !skip(key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 func (c *HashLRU) Contains(key blockHash) bool {
 	_, ok := c.index[key]
 	return ok

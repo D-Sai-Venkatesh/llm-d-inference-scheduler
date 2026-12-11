@@ -39,10 +39,15 @@ seat back only when a waiting session needs the room or a pod outgrows its space
   while its session has not completed its `quantum`, and after them once it has, so a session that
   keeps spawning threads cannot keep others out. In its session's queue, requests of threads that
   had a seat when they arrived go before it.
-- **Serving.** On each pod, only the first request, that of the session served longest ago, may go:
-  when it fits in the GPU budget beside the requests running there. A request that does not fit
-  holds the pod, so a large context is never overtaken by small ones; with nothing running, any
-  request goes. Across pods, the oldest of the requests that may go goes.
+- **Serving.** On each pod one waiting request may go. It is that of the session served longest ago,
+  whose blocks are the closest to the eviction end of the pod's cache, unless its write would evict
+  the cached blocks of another waiting request: as many blocks as its uncached prompt exceeds the
+  cache's free room, from the eviction end. That request then goes first when this saves more of
+  the waiting requests' blocks than it puts at risk, while its session is within its `quantum`, or
+  whenever no session waits for a seat (*protect-first*). The request chosen goes when it fits in
+  the GPU budget beside the requests running there; one that does not fit holds the pod, so a
+  large context is never overtaken by small ones, and with nothing running any request goes.
+  Across pods, the oldest of the requests that may go goes.
 - **Giving seats back.** A seat goes only when room is needed: on the pod claimed by a thread that
   fits nowhere, or on a pod whose seated threads have grown past its seat budget. At most one goes
   per dispatch decision. A thread with nothing waiting or running for `idleSeconds` goes first, the

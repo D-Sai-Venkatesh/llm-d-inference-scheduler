@@ -22,6 +22,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
@@ -32,7 +33,11 @@ type pod struct {
 	// cache is the pod's index: an LRU of the hashes of the blocks the pod is
 	// expected to have cached, in blocks of blockSizeTokens tokens. It changes
 	// only when a request is sent to the pod, and by LRU eviction.
-	cache *approximateprefix.HashLRU
+	// cacheGeneration counts its changes, for protect, the pod's last serving
+	// choice.
+	cache           *approximateprefix.HashLRU
+	cacheGeneration uint64
+	protect         *protectMemo
 	// seatedSpace is the CPU tier space promised to the seated threads: room
 	// for each one's last prompt.
 	seatedSpace blockSpace
@@ -145,7 +150,16 @@ func (g *GroupScheduler) resizeCacheToCPUTier(p *pod) {
 	_, cpuTierTokens := g.kvSpaceTokens(p)
 	if n := cpuTierTokens / g.cfg.BlockSizeTokens; p.cache.Cap() != n {
 		p.cache.Resize(n)
+		p.cacheGeneration++
 	}
+}
+
+// addToCache adds a request's prompts to the pod's cache, which now holds them.
+// The caller holds g.mu.
+func (g *GroupScheduler) addToCache(p *pod, prompts [][]prefixhash.BlockHash) {
+	g.resizeCacheToCPUTier(p)
+	addPromptsToCache(p.cache, prompts)
+	p.cacheGeneration++
 }
 
 // maxBlocksForSeatedThreads is the share of the pod's CPU tier space, in

@@ -174,8 +174,7 @@ func (g *GroupScheduler) PreRequest(ctx context.Context, request *fwksched.Infer
 	defer g.mu.Unlock()
 	p := g.pods[target.GetMetadata().ID]
 	if p != nil {
-		g.resizeCacheToCPUTier(p)
-		addPromptsToCache(p.cache, call.blocks.prompts)
+		g.addToCache(p, call.blocks.prompts)
 	}
 	r := g.runningRequests[request.RequestID]
 	if r == nil {

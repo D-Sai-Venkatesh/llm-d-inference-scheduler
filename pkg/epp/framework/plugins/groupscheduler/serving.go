@@ -17,13 +17,14 @@ limitations under the License.
 package groupscheduler
 
 import (
+	"slices"
+
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
 
-// servedLongestAgo reports whether head a goes before head b on their pod: the
-// session served longest ago goes first, its blocks being the closest to the
-// eviction end of the pod's cache. A session not served yet goes before any
-// served one.
+// servedLongestAgo reports whether head a comes before head b in their pod's
+// serving order: the session served longest ago first, then the request that
+// arrived first. A session not served yet comes before any served one.
 func servedLongestAgo(a, b *queueHead) bool {
 	if a.session.lastDispatchNumber != b.session.lastDispatchNumber {
 		return a.session.lastDispatchNumber < b.session.lastDispatchNumber
@@ -32,24 +33,31 @@ func servedLongestAgo(a, b *queueHead) bool {
 }
 
 // nextToServe returns the request of an admitted session that goes next, or
-// nil. On each pod only the first request, the one of the session served
-// longest ago, may go, and only when it fits on the pod's GPU: one that does not fit holds the pod, so
-// that a large context is not overtaken by small ones. Across pods, the oldest
-// of the requests that may go goes. A thread without a seat waits for one,
-// including the threads of a session that gave up its seats in this pass. The
-// caller holds g.mu.
-func (g *GroupScheduler) nextToServe(admitted []*queueHead) *queueHead {
-	firstOnPod := map[*pod]*queueHead{}
+// nil. On each pod only the request chosen by chooseOnPod may go, and only when
+// it fits on the pod's GPU: one that does not fit holds the pod, so that a
+// large context is not overtaken by small ones. Across pods, the oldest of the
+// requests that may go goes. A thread without a seat waits for one, including
+// the threads of a session that gave up its seats in this pass. anyWaiting
+// tells whether a session waits for a seat. The caller holds g.mu.
+func (g *GroupScheduler) nextToServe(admitted []*queueHead, anyWaiting bool) *queueHead {
+	onPod := map[*pod][]*queueHead{}
 	for _, h := range admitted {
-		if h.thread.seat == nil {
-			continue
-		}
-		if first := firstOnPod[h.thread.seat]; first == nil || servedLongestAgo(h, first) {
-			firstOnPod[h.thread.seat] = h
+		if p := h.thread.seat; p != nil {
+			onPod[p] = append(onPod[p], h)
 		}
 	}
 	var next *queueHead
-	for p, h := range firstOnPod {
+	for p, heads := range onPod {
+		slices.SortFunc(heads, func(a, b *queueHead) int {
+			switch {
+			case servedLongestAgo(a, b):
+				return -1
+			case servedLongestAgo(b, a):
+				return 1
+			}
+			return 0
+		})
+		h := g.chooseOnPod(p, heads, anyWaiting)
 		if g.fitsOnGPU(p, h.blocks.prompts) && (next == nil || h.enqueued.Before(next.enqueued)) {
 			next = h
 		}

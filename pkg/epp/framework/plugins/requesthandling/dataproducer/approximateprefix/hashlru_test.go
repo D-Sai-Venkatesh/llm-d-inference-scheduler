@@ -430,3 +430,35 @@ func TestHashLRUResizeShrinkAboveLenOnlyLowersLimit(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+// TestHashLRUTailKeys checks that TailKeys walks from the next eviction toward
+// the most recent key, passes over skipped keys, stops at n, and moves nothing.
+func TestHashLRUTailKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		n    int
+		skip func(blockHash) bool
+		want []blockHash
+	}{
+		{name: "next_eviction_first", n: 2, want: []blockHash{2, 3}},
+		{name: "skipped_keys_are_passed_over", n: 2, skip: func(k blockHash) bool { return k == 3 }, want: []blockHash{2, 4}},
+		{name: "n_beyond_the_length_returns_every_key", n: 9, want: []blockHash{2, 3, 4, 1}},
+		{name: "zero_returns_none", n: 0, want: []blockHash{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewHashLRU(4)
+			for _, k := range []blockHash{1, 2, 3, 4} {
+				c.Add(k)
+			}
+			c.Add(1) // refreshed: the most recent key, 2 is the next eviction
+			got := c.TailKeys(tt.n, tt.skip)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("TailKeys(%d) = %v, want %v", tt.n, got, tt.want)
+			}
+			if again := c.TailKeys(4, nil); !slices.Equal(again, []blockHash{2, 3, 4, 1}) {
+				t.Fatalf("TailKeys moved keys: %v", again)
+			}
+		})
+	}
+}

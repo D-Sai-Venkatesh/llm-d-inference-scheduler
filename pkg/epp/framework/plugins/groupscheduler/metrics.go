@@ -27,6 +27,7 @@ import (
 const (
 	victimIdleThread    = "idle_thread"
 	victimQuantumDone   = "quantum_done"
+	victimMidQuantum    = "mid_quantum"
 	triggerWaiting      = "waiting_session"
 	triggerNewThread    = "new_thread"
 	triggerOverBudget   = "over_budget"
@@ -43,6 +44,7 @@ const (
 // scheduler's state when they are collected.
 type metrics struct {
 	admissions        prometheus.Counter
+	claims            prometheus.Counter
 	seatsGivenUp      *prometheus.CounterVec
 	untrackedRequests prometheus.Counter
 	reapedRequests    prometheus.Counter
@@ -69,6 +71,7 @@ func newMetrics(g *GroupScheduler, instance string) *metrics {
 	}
 	return &metrics{
 		admissions: counter("admissions_total", "Sessions seated from the admission queue."),
+		claims:     counter("claims_total", "Pods claimed by a thread that fit on no pod, to make room for it there."),
 		seatsGivenUp: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem:   metricsutil.LLMDRouterEndpointPickerSubsystem,
 			Name:        metricNamePrefix + "seats_given_up_total",
@@ -103,7 +106,7 @@ func newMetrics(g *GroupScheduler, instance string) *metrics {
 
 // collectors returns every collector to register.
 func (m *metrics) collectors() []prometheus.Collector {
-	return []prometheus.Collector{m.admissions, m.seatsGivenUp, m.untrackedRequests, m.reapedRequests,
+	return []prometheus.Collector{m.admissions, m.claims, m.seatsGivenUp, m.untrackedRequests, m.reapedRequests,
 		m.offSeatRequests, m.expiredHolds, m.waitingSessions, m.state}
 }
 

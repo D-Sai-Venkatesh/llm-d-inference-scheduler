@@ -98,9 +98,13 @@ func TestSpaces(t *testing.T) {
 		metrics *fwkdl.Metrics
 		wantGPU int
 		wantCPU int
+		// wantSeatBudget and wantGPUBudget are the default shares, 80 % of each
+		// space, in 64-token blocks.
+		wantSeatBudget int
+		wantGPUBudget  int
 	}{
 		{name: "configured_spaces_win", params: `{"gpuSpaceTokens":1000,"cpuTierSpaceTokens":5000}`, metrics: metrics(16, 100, 6400), wantGPU: 1000, wantCPU: 5000},
-		{name: "spaces_read_from_pod", metrics: metrics(16, 100, 6400), wantGPU: 1600, wantCPU: 6400},
+		{name: "spaces_read_from_pod", metrics: metrics(16, 100, 6400), wantGPU: 1600, wantCPU: 6400, wantSeatBudget: 80, wantGPUBudget: 20},
 		{name: "no_tier_means_cpu_tier_equals_gpu", metrics: metrics(16, 100, 0), wantGPU: 1600, wantCPU: 1600},
 		{name: "cpu_tier_follows_configured_gpu", params: `{"gpuSpaceTokens":1000}`, metrics: metrics(16, 100, 0), wantGPU: 1000, wantCPU: 1000},
 		{name: "nothing_reported_yet", metrics: &fwkdl.Metrics{}},
@@ -108,9 +112,14 @@ func TestSpaces(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := newTestScheduler(t, tt.params)
-			gpu, cpu := g.kvSpaceTokens(&pod{endpoint: newTestEndpoint("a", bylabel.RoleDecode, tt.metrics)})
+			p := &pod{endpoint: newTestEndpoint("a", bylabel.RoleDecode, tt.metrics)}
+			gpu, cpu := g.kvSpaceTokens(p)
 			require.Equal(t, tt.wantGPU, gpu, "GPU space")
 			require.Equal(t, tt.wantCPU, cpu, "CPU tier space")
+			if tt.wantSeatBudget != 0 {
+				require.Equal(t, tt.wantSeatBudget, g.maxBlocksForSeatedThreads(p), "seat budget")
+				require.Equal(t, tt.wantGPUBudget, g.maxBlocksForRunningRequests(p), "GPU budget")
+			}
 		})
 	}
 }

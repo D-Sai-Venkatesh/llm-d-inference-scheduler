@@ -98,6 +98,11 @@ func (g *GroupScheduler) removePod(id fwkdl.ID, p *pod) {
 	for t := range p.seatedThreads {
 		g.releaseSeat(t, now)
 	}
+	for t, claimed := range g.claims {
+		if claimed == p {
+			delete(g.claims, t)
+		}
+	}
 	delete(g.pods, id)
 }
 

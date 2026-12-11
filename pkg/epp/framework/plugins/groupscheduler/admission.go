@@ -18,6 +18,7 @@ package groupscheduler
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -45,17 +46,10 @@ func (g *GroupScheduler) NewState(context.Context) any { return nil }
 // the cleanup when due. Then a pod over its seat budget gives up one seat. A
 // call of a turn that holds GPU space then goes, without checks: its turn
 // already took its place, and its prefilled KV waits under a lease. Otherwise
-// seats are given, each where it fits best, in this order: to the oldest new
-// thread of an admitted session within its quantum, since seated sessions come
-// before waiting ones; to the waiting session that joined the admission queue
-// first; and, when no session waits, to the oldest new thread of an admitted
-// session whose quantum is done. One that fits nowhere has a seat given up for
-// it if any may be, never one of its own session's, and is tried again; when
-// it still fits nowhere it keeps waiting, and the ones after it are not tried.
-// At most one seat is given up per pass. Then the next request of the admitted
-// sessions is chosen by nextToServe. A request the group does not track goes
-// before it when older. Pick only chooses: a request counts as running once
-// flow control dispatches it, in ReserveDispatch.
+// the threads without a seat are seated by seatSeekers, and the next request
+// of the admitted sessions is chosen by nextToServe. A request the group does
+// not track goes before it when older. Pick only chooses: a request counts as
+// running once flow control dispatches it, in ReserveDispatch.
 func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
 		return nil, nil //nolint:nilnil
@@ -66,9 +60,8 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	g.cleanUpIfDue(ctx, now)
 	g.releaseExpiredHolds(now)
 	gaveUpSeat := g.giveUpSeatOnOverBudgetPod(now)
-	var ofHeldTurn, untracked, waiting *queueHead
-	var admitted []*queueHead
-	numWaitingSessions := 0
+	var ofHeldTurn, untracked *queueHead
+	var admitted, waiting []*queueHead
 	band.IterateQueues(func(queue flowcontrol.FlowQueueAccessor) bool {
 		head := g.queueHeadOf(queue)
 		switch {
@@ -84,40 +77,17 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 		case head.session.isAdmitted():
 			admitted = append(admitted, head)
 		default:
-			numWaitingSessions++
-			if waiting == nil || head.joinedAdmissionQueueAt().Before(waiting.joinedAdmissionQueueAt()) {
-				waiting = head
-			}
+			waiting = append(waiting, head)
 		}
 		return true
 	})
-	g.metrics.waitingSessions.Set(float64(numWaitingSessions))
+	g.metrics.waitingSessions.Set(float64(len(waiting)))
 	if ofHeldTurn != nil {
 		return ofHeldTurn.queue, nil
 	}
-	newThread, newThreadOfDoneSession := g.oldestNewThreads(admitted)
-	if newThread != nil {
-		seated, gaveUp := g.seatWhereItFits(newThread, !gaveUpSeat, triggerNewThread, now)
-		gaveUpSeat = gaveUpSeat || gaveUp
-		if !seated {
-			waiting = nil
-		}
-	}
-	if waiting != nil {
-		seated, gaveUp := g.seatWhereItFits(waiting, !gaveUpSeat, triggerWaiting, now)
-		gaveUpSeat = gaveUpSeat || gaveUp
-		if seated {
-			numWaitingSessions--
-			g.metrics.admissions.Inc()
-			g.startQuantum(waiting.session)
-			admitted = append(admitted, waiting)
-		}
-	}
-	if newThreadOfDoneSession != nil && numWaitingSessions == 0 && newThreadOfDoneSession.session.isAdmitted() {
-		g.seatWhereItFits(newThreadOfDoneSession, !gaveUpSeat, triggerNewThread, now)
-	}
-	g.metrics.waitingSessions.Set(float64(numWaitingSessions))
-	next := g.nextToServe(admitted)
+	admittedNow := g.seatSeekers(admitted, waiting, !gaveUpSeat, now)
+	g.metrics.waitingSessions.Set(float64(len(waiting) - len(admittedNow)))
+	next := g.nextToServe(append(admitted, admittedNow...))
 	if untracked != nil && (next == nil || untracked.enqueued.Before(next.enqueued)) {
 		return untracked.queue, nil
 	}
@@ -127,41 +97,122 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	return next.queue, nil
 }
 
-// oldestNewThreads returns, among the heads of admitted sessions whose thread
-// has no seat, the oldest of a session within its quantum and the oldest of a
-// session whose quantum is done, or nil.
-func (g *GroupScheduler) oldestNewThreads(admitted []*queueHead) (withinQuantum, quantumDone *queueHead) {
+// seatSeekers seats the threads without a seat, and returns the heads of the
+// waiting sessions it seated, which are admitted now. They are taken in this
+// order: the new threads of admitted sessions within their quantum, oldest
+// first, since seated sessions come before waiting ones; the waiting sessions,
+// the one that joined the admission queue first first; and the new threads of
+// admitted sessions whose quantum is done, oldest first, so that a session that
+// keeps spawning threads cannot keep others out. Each is seated on the best pod
+// where it fits that no other thread has claimed, and its blocks are charged
+// there at once: its request may still wait for the GPU, and the next one to be
+// seated must see the space taken. One that fits on none keeps the pod it
+// claimed, or claims the unclaimed pod it is the least short of room on; when
+// every pod is claimed it waits. Seats are given up for it only there, so that
+// one large thread does not scatter victims over the pods, and no other thread
+// is seated there meanwhile, so that smaller ones do not take the room freed
+// for it. When mayGiveUp, one seat on its claimed pod is given up for the first
+// that has one to give, by chooseVictim, never one of its own session's but its
+// idle threads, and it is tried again. A new thread whose session gave up its
+// seats in this pass is not seated: its session waits in the admission queue.
+// The caller holds g.mu.
+func (g *GroupScheduler) seatSeekers(admitted, waiting []*queueHead, mayGiveUp bool, now time.Time) []*queueHead {
+	var withinQuantum, quantumDone []*queueHead
 	for _, h := range admitted {
-		if h.thread.seat != nil {
+		switch {
+		case h.thread.seat != nil:
+		case g.quantumDone(h.session):
+			quantumDone = append(quantumDone, h)
+		default:
+			withinQuantum = append(withinQuantum, h)
+		}
+	}
+	oldestFirst := func(a, b *queueHead) int { return a.enqueued.Compare(b.enqueued) }
+	slices.SortFunc(withinQuantum, oldestFirst)
+	slices.SortFunc(quantumDone, oldestFirst)
+	slices.SortFunc(waiting, func(a, b *queueHead) int { return a.joinedAdmissionQueueAt().Compare(b.joinedAdmissionQueueAt()) })
+	seekers := slices.Concat(withinQuantum, waiting, quantumDone)
+	seeking := map[*thread]bool{}
+	for _, h := range seekers {
+		seeking[h.thread] = true
+	}
+	claimedBy := map[*pod]*thread{}
+	for t, p := range g.claims {
+		if seeking[t] {
+			claimedBy[p] = t
+		} else {
+			delete(g.claims, t)
+		}
+	}
+	isWaiting := map[*queueHead]bool{}
+	for _, h := range waiting {
+		isWaiting[h] = true
+	}
+	var admittedNow []*queueHead
+	for _, h := range seekers {
+		s, t := h.session, h.thread
+		if t.seat != nil || (!isWaiting[h] && !s.isAdmitted()) {
 			continue
 		}
-		oldest := &withinQuantum
-		if g.quantumDone(h.session) {
-			oldest = &quantumDone
+		wasAdmitted := s.isAdmitted()
+		open := func(p *pod) bool { return claimedBy[p] == nil || claimedBy[p] == t }
+		seated := g.seatOnBestPod(t, h.blocks, open)
+		if !seated {
+			p := g.claims[t]
+			if p == nil {
+				if p = g.claimPod(h.blocks, claimedBy); p == nil {
+					continue
+				}
+				g.claims[t], claimedBy[p] = p, t
+				g.metrics.claims.Inc()
+			}
+			if !mayGiveUp {
+				continue
+			}
+			v, ok := g.chooseVictim(p, s, false, now)
+			if !ok {
+				continue
+			}
+			trigger := triggerNewThread
+			if !wasAdmitted {
+				trigger = triggerWaiting
+			}
+			g.giveUp(v, now, trigger)
+			mayGiveUp = false
+			if seated = g.seatOnBestPod(t, h.blocks, open); !seated {
+				continue
+			}
 		}
-		if *oldest == nil || h.enqueued.Before((*oldest).enqueued) {
-			*oldest = h
+		g.chargeSeat(t, h.blocks)
+		if p := g.claims[t]; p != nil {
+			delete(claimedBy, p)
+			delete(g.claims, t)
+		}
+		if !wasAdmitted {
+			g.metrics.admissions.Inc()
+			g.startQuantum(s)
+			admittedNow = append(admittedNow, h)
 		}
 	}
-	return withinQuantum, quantumDone
+	return admittedNow
 }
 
-// seatWhereItFits seats h's thread on the best pod where it fits, and charges
-// its blocks there at once: its request may still wait for the GPU, and the
-// next thread to be seated must see the space taken. When it fits nowhere and
-// mayGiveUp, one seat is given up for it, never one of its own session's, and
-// it is tried again. It reports whether the thread is seated, and whether a
-// seat was given up. The caller holds g.mu.
-func (g *GroupScheduler) seatWhereItFits(h *queueHead, mayGiveUp bool, trigger string, now time.Time) (seated, gaveUp bool) {
-	seated = g.seatOnBestPod(h.thread, h.blocks)
-	if !seated && mayGiveUp {
-		gaveUp = g.giveUpSeatFor(h.blocks, h.session, trigger, now)
-		seated = gaveUp && g.seatOnBestPod(h.thread, h.blocks)
+// claimPod returns the pod that a thread with these blocks, fitting on none,
+// claims: of the pods not claimed yet, the one it is the least short of room
+// on, then the lowest pod id; nil when every pod is claimed. The caller holds
+// g.mu.
+func (g *GroupScheduler) claimPod(blocks promptBlocks, claimedBy map[*pod]*thread) *pod {
+	var best podChoice
+	for _, c := range g.podChoices(blocks) {
+		if claimedBy[c.pod] != nil {
+			continue
+		}
+		if best.pod == nil || c.freeBlocksAfterSeating > best.freeBlocksAfterSeating ||
+			(c.freeBlocksAfterSeating == best.freeBlocksAfterSeating && c.id < best.id) {
+			best = c
+		}
 	}
-	if seated {
-		g.chargeSeat(h.thread, h.blocks)
-	}
-	return seated, gaveUp
+	return best.pod
 }
 
 // joinedAdmissionQueueAt is when the head's session joined the admission

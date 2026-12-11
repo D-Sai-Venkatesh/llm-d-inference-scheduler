@@ -53,7 +53,7 @@ func TestMetrics(t *testing.T) {
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 360), 0)), {at: 1, ended: "A1"},
 				pick(2, "W1", queued("W1", "W", tokenRange(501, 540), 2)),
 			},
-			wantCounters: map[string]float64{"admissions": 2, "given_up/quantum_done/waiting_session": 1},
+			wantCounters: map[string]float64{"admissions": 2, "claims": 1, "given_up/quantum_done/waiting_session": 1},
 			wantGauges:   map[string]float64{"waiting_sessions": 0},
 		},
 		{
@@ -66,6 +66,24 @@ func TestMetrics(t *testing.T) {
 			wantCounters: map[string]float64{"admissions": 2, "given_up/idle_thread/over_budget": 1},
 		},
 		{
+			name: "session_given_up_mid_quantum_on_an_over_budget_pod_is_counted",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), {at: 1, ended: "A1"},
+				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)), {at: 3, ended: "B1", outputTokens: 40},
+				pick(4, ""),
+			},
+			wantCounters: map[string]float64{"admissions": 2, "given_up/mid_quantum/over_budget": 1},
+		},
+		{
+			name: "claim_is_counted_once_per_pod",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 360), 0)),
+				pick(1, "", queued("W1", "W", tokenRange(501, 540), 1), queued("X1", "X", tokenRange(601, 640), 1)),
+			},
+			wantCounters: map[string]float64{"admissions": 1, "claims": 1},
+			wantGauges:   map[string]float64{"waiting_sessions": 2},
+		},
+		{
 			name:   "seat_given_up_for_a_new_thread_is_counted",
 			params: `"quantum":1`,
 			steps: []trafficStep{
@@ -73,7 +91,7 @@ func TestMetrics(t *testing.T) {
 				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)),
 				pick(3, "B-sub1", queuedRequest{id: "B-sub1", agent: "B", thread: "B-sub", tokens: tokenRange(601, 640), arrived: 3}),
 			},
-			wantCounters: map[string]float64{"admissions": 2, "given_up/quantum_done/new_thread": 1},
+			wantCounters: map[string]float64{"admissions": 2, "claims": 1, "given_up/quantum_done/new_thread": 1},
 		},
 		{
 			name:         "request_without_tokens_is_counted",
@@ -126,7 +144,7 @@ func TestMetrics(t *testing.T) {
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 16), 0)), {at: 1, ended: "A1"},
 				pick(2, "", queued("W1", "W", tokenRange(501, 900), 2)),
 			},
-			wantCounters: map[string]float64{"admissions": 1},
+			wantCounters: map[string]float64{"admissions": 1, "claims": 1},
 			wantGauges: map[string]float64{
 				"seated_blocks{p1}": 4, "seat_budget_blocks{p1}": 95,
 				"running_blocks{p1}": 0, "running_budget_blocks{p1}": 8000,
@@ -137,7 +155,7 @@ func TestMetrics(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			params := []string{`"blockSizeTokens":4`, `"cpuTierSpaceTokens":400`, `"gpuSpaceTokens":40000`}
+			params := []string{`"blockSizeTokens":4`, `"cpuTierSpaceTokens":400`, `"cpuTierSpaceFraction":0.95`, `"gpuSpaceTokens":40000`}
 			if tt.params != "" {
 				params = append(params, tt.params)
 			}
@@ -149,12 +167,13 @@ func TestMetrics(t *testing.T) {
 			m := g.metrics
 			counters := map[string]float64{
 				"admissions":    testutil.ToFloat64(m.admissions),
+				"claims":        testutil.ToFloat64(m.claims),
 				"untracked":     testutil.ToFloat64(m.untrackedRequests),
 				"reaped":        testutil.ToFloat64(m.reapedRequests),
 				"off_seat":      testutil.ToFloat64(m.offSeatRequests),
 				"expired_holds": testutil.ToFloat64(m.expiredHolds),
 			}
-			for _, victim := range []string{victimIdleThread, victimQuantumDone} {
+			for _, victim := range []string{victimIdleThread, victimQuantumDone, victimMidQuantum} {
 				for _, trigger := range []string{triggerWaiting, triggerNewThread, triggerOverBudget} {
 					counters["given_up/"+victim+"/"+trigger] = testutil.ToFloat64(m.seatsGivenUp.WithLabelValues(victim, trigger))
 				}

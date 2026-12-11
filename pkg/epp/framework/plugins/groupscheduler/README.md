@@ -11,7 +11,7 @@ extends the last. When more sessions share a pod than its KV cache holds, each s
 evicted while it waits on its tool call, and its next request recomputes them. The group scheduler
 prevents that thrashing: it seats a session on a pod only while the session's prompts fit in the
 pod's KV space, keeps the other sessions in a first-come, first-served admission queue, and takes a
-seat back only when a waiting session needs the room.
+seat back only when a waiting session needs the room or a pod outgrows its space.
 
 ## How it works
 
@@ -20,31 +20,39 @@ seat back only when a waiting session needs the room.
   the `agent-identity` plugin. A request without an agent id is a session of its own, keyed by its
   `x-request-id` header, which a coordinator sends unchanged on every call of a turn. A session is
   admitted as a whole, and each of its threads is seated on one pod.
-- **Two spaces per pod.** The *seat budget* is a share of the pod's CPU tier space (0.95 by
+- **Two spaces per pod.** The *seat budget* is a share of the pod's CPU tier space (0.80 by
   default): room promised to the seated threads for their last prompts, plus their *growth*, the
   length of each one's last response, by which its next prompt is longer. The *GPU budget* is a
   share of the pod's GPU space (0.80 by default), taken by the requests running on the pod. Each
   block counts once, however many prompts include it. Without a CPU tier both spaces have the GPU's
   size.
-- **Admission.** The waiting session that joined the admission queue first is seated on the pod
-  where it fits, by the fewest tokens the pod's cache does not hold, then the most free space, then
-  the pod id. An empty pod takes any session; a pod that has not reported its sizes takes none. When
-  the first waiting session fits nowhere, no session behind it is tried.
+- **Admission.** Waiting sessions are seated in the order they joined the admission queue, each on
+  the pod where it fits, by the fewest tokens the pod's cache does not hold, then the most free
+  space, then the pod id. An empty pod takes any session; a pod that has not reported its sizes
+  takes none. A session that fits nowhere *claims* a pod, the one it is the least short of room on,
+  and keeps it until it is seated there: seats are given up for it only on that pod, so it does not
+  scatter victims over the pods, and nothing else is seated there meanwhile, so smaller sessions do
+  not take the room freed for it. Those behind it are seated on the other pods; with one pod, or
+  every pod claimed, they wait.
 - **New threads.** A new thread of an admitted session, such as a sub-agent, is seated the same way,
-  only where it fits. It goes before the waiting sessions while its session has not completed its
-  `quantum`, and after them once it has, so a session that keeps spawning threads cannot keep
-  others out. Until it is seated, its session's later requests wait behind it.
+  only where it fits, and claims a pod when it fits nowhere. It goes before the waiting sessions
+  while its session has not completed its `quantum`, and after them once it has, so a session that
+  keeps spawning threads cannot keep others out. In its session's queue, requests of threads that
+  had a seat when they arrived go before it.
 - **Serving.** On each pod, only the first request, that of the session served longest ago, may go:
   when it fits in the GPU budget beside the requests running there. A request that does not fit
   holds the pod, so a large context is never overtaken by small ones; with nothing running, any
   request goes. Across pods, the oldest of the requests that may go goes.
-- **Giving seats back.** A seat goes only when room is needed: for a new thread or the first waiting
-  session that fits nowhere, or on a pod over its seat budget. Never one of the asking session's own,
-  other than its idle threads. At most one goes per dispatch decision: a thread with nothing
-  waiting or running for `idleSeconds` first, the longest idle; otherwise a session that has
-  completed its `quantum` of requests since it was seated, the longest seated, which leaves as a
-  whole. A session that loses its last seat, this way or because its pod is removed, joins the
-  admission queue at that moment. Its blocks stay in the pod's cache.
+- **Giving seats back.** A seat goes only when room is needed: on the pod claimed by a thread that
+  fits nowhere, or on a pod whose seated threads have grown past its seat budget. At most one goes
+  per dispatch decision. A thread with nothing waiting or running for `idleSeconds` goes first, the
+  longest idle; the asking session's own threads count as idle even with requests waiting, since
+  those wait behind its new thread. Otherwise the session with the most requests completed since it
+  was seated leaves as a whole, the one seated longer on a tie: for a thread that fits nowhere, only
+  a session that has completed its `quantum`, and never the asking one; on a pod over its budget,
+  any session, but not the pod's only one. A session that loses its last seat, this way or because
+  its pod is removed, joins the admission queue at that moment. Its blocks stay in the pod's
+  cache.
 - **Requests.** A tracked request is waiting from its arrival until flow control dispatches it, then
   running until its response ends or it is abandoned. A request still running after
   `runningRequestTimeoutSeconds` is taken as lost and stops counting. A session or thread with no
@@ -139,7 +147,7 @@ requestHandler:
 | `gpuSpaceTokens` | `0` | A pod's GPU KV space in tokens. `0` takes the pod's cache block size times its GPU blocks (vLLM `vllm:cache_config_info`). |
 | `cpuTierSpaceTokens` | `0` | A pod's CPU tier KV space in tokens. `0` takes the tier the pod reports (vLLM `vllm:kv_offload_config_info`), else the GPU space. |
 | `gpuSpaceFraction` | `0.80` | The share of the GPU space the running requests may take. |
-| `cpuTierSpaceFraction` | `0.95` | The share of the CPU tier space the seated threads may take. |
+| `cpuTierSpaceFraction` | `0.80` | The share of the CPU tier space the seated threads may take. |
 | `blockSizeTokens` | `64` | Tokens per block in the scheduler's index. It need not match the model server's block size. |
 | `quantum` | `8` | Completed requests, counted from its seating, after which a session may give its seats to a waiting one. |
 | `idleSeconds` | `20` | How long a thread with nothing waiting or running keeps its seat before the seat may be given to another, and how long a turn whose probe was refused holds its GPU space with no call in flight. |
@@ -161,7 +169,8 @@ Metrics carry the `plugin` label, the plugin's instance name; the per-pod gauges
 | `llm_d_epp_group_scheduler_admitted_sessions` | Gauge | | Sessions holding at least one seat. |
 | `llm_d_epp_group_scheduler_waiting_sessions` | Gauge | | Sessions with a request waiting for a seat. |
 | `llm_d_epp_group_scheduler_admissions_total` | Counter | | Sessions seated from the admission queue. |
-| `llm_d_epp_group_scheduler_seats_given_up_total` | Counter | `victim`, `trigger` | Seat give-ups: `victim` is `idle_thread` or `quantum_done` (a session leaving as a whole counts once); `trigger` is `new_thread`, `waiting_session` or `over_budget`. |
+| `llm_d_epp_group_scheduler_claims_total` | Counter | | Pods claimed by a session or new thread that fit on no pod. |
+| `llm_d_epp_group_scheduler_seats_given_up_total` | Counter | `victim`, `trigger` | Seat give-ups: `victim` is `idle_thread`, `quantum_done` or `mid_quantum` (a session leaving as a whole counts once); `trigger` is `new_thread`, `waiting_session` or `over_budget`. |
 | `llm_d_epp_group_scheduler_untracked_requests_total` | Counter | | Requests that carry no prompt token ids. |
 | `llm_d_epp_group_scheduler_reaped_requests_total` | Counter | | Requests taken as lost: without an end for `runningRequestTimeoutSeconds`. It stays at zero unless an end goes unseen. |
 | `llm_d_epp_group_scheduler_off_seat_requests_total` | Counter | | Requests sent to a pod other than their seat, which signals a configuration where another plugin chooses the pod. |
@@ -181,7 +190,8 @@ once when a request reaches a pod without a dispatch reservation.
   is done, so its seats go only once its threads have been idle that long (or it completed its
   quantum); until then, sessions waiting for that room wait.
 - **Growth is the last response's length.** A thread's next prompt also carries the next user or
-  tool message, which is not known ahead, so seated prompts can briefly exceed the seat budget.
+  tool message, which is not known ahead, so seated prompts can exceed the seat budget until the
+  next dispatch decision gives a seat up.
 - **Disaggregated prefill and decode needs conditional decode.** Without it, a turn's decode call
   waits like a first call and may miss the prefill pod's KV lease. Prefill pods are not budgeted:
   their model servers queue the prefills they get. With the llm-d-router sidecar instead of the

@@ -123,44 +123,45 @@ func (c podChoice) fits() bool {
 	return c.freeBlocksAfterSeating >= 0 || len(c.pod.seatedThreads) == 0
 }
 
-// choosePod returns the best pod for a thread with these blocks, by
-// betterThan, among those accept takes and whose sizes are known, or a choice
-// with no pod. The caller holds g.mu.
-func (g *GroupScheduler) choosePod(blocks promptBlocks, accept func(podChoice) bool) podChoice {
+// podChoices returns each pod whose sizes are known as a choice for a thread
+// with these blocks. The caller holds g.mu.
+func (g *GroupScheduler) podChoices(blocks promptBlocks) []podChoice {
 	total := 0
 	for _, n := range blocks.promptTokens {
 		total += n
 	}
-	var best podChoice
+	choices := make([]podChoice, 0, len(g.pods))
 	for id, p := range g.pods {
 		if _, cpuTierTokens := g.kvSpaceTokens(p); cpuTierTokens == 0 {
 			continue // a pod that has not reported its sizes takes no seats
 		}
 		g.resizeCacheToCPUTier(p)
 		space := &p.seatedSpace
-		c := podChoice{
+		choices = append(choices, podChoice{
 			pod:            p,
 			id:             id.String(),
 			uncachedTokens: total - numCachedPrefixTokens(p.cache, blocks.prompts, blocks.promptTokens, g.cfg.BlockSizeTokens),
 			freeBlocksAfterSeating: g.maxBlocksForSeatedThreads(p) - space.numBlocksUsed() -
 				g.numGrowthBlocks(p) - space.numBlocksNotUsed(blocks.prompts),
-		}
-		if accept(c) && c.betterThan(best) {
+		})
+	}
+	return choices
+}
+
+// seatOnBestPod seats t on the best pod where it fits, by betterThan, among
+// those open takes, and reports whether it did. The caller holds g.mu.
+func (g *GroupScheduler) seatOnBestPod(t *thread, blocks promptBlocks, open func(*pod) bool) bool {
+	var best podChoice
+	for _, c := range g.podChoices(blocks) {
+		if open(c.pod) && c.fits() && c.betterThan(best) {
 			best = c
 		}
 	}
-	return best
-}
-
-// seatOnBestPod seats t on the best pod where it fits, and reports whether it
-// did. The caller holds g.mu.
-func (g *GroupScheduler) seatOnBestPod(t *thread, blocks promptBlocks) bool {
-	c := g.choosePod(blocks, podChoice.fits)
-	if c.pod == nil {
+	if best.pod == nil {
 		return false
 	}
-	t.seat = c.pod
-	c.pod.seatedThreads[t] = struct{}{}
+	t.seat = best.pod
+	best.pod.seatedThreads[t] = struct{}{}
 	return true
 }
 

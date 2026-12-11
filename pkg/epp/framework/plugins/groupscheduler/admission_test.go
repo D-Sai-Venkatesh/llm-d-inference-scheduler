@@ -61,8 +61,13 @@ func TestAdmission(t *testing.T) {
 		},
 		{
 			name:             "waiting_session_that_joined_first_is_admitted",
+			steps:            []admissionStep{pick("C1", queued("B1", "B", tokenRange(301, 500), 2), queued("C1", "C", tokenRange(1001, 1200), 1))},
+			wantSeatedBlocks: 50,
+		},
+		{
+			name:             "waiting_sessions_that_fit_are_all_admitted_in_one_pass",
 			steps:            []admissionStep{pick("C1", queued("B1", "B", tokenRange(301, 316), 2), queued("C1", "C", tokenRange(401, 416), 1))},
-			wantSeatedBlocks: 4,
+			wantSeatedBlocks: 8,
 		},
 		{
 			name: "waiting_session_that_does_not_fit_holds_those_behind_it",
@@ -111,7 +116,7 @@ func TestAdmission(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400,"gpuSpaceTokens":40000}`)
+			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400,"cpuTierSpaceFraction":0.95,"gpuSpaceTokens":40000}`)
 			ep := newTestEndpoint("p1", bylabel.RoleDecode, nil)
 			require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 			tr := newTestTraffic(t, g)

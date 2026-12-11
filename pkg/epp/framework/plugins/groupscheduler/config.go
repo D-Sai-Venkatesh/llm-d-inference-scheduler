@@ -23,7 +23,7 @@ import (
 
 const (
 	defaultGPUSpaceFraction             = 0.80
-	defaultCPUTierSpaceFraction         = 0.95
+	defaultCPUTierSpaceFraction         = 0.80
 	defaultBlockSizeTokens              = 64
 	defaultQuantum                      = 8
 	defaultIdleSeconds                  = 20
@@ -41,7 +41,7 @@ type config struct {
 	// the tier size the pod reports, or the GPU space while it reports none.
 	CPUTierSpaceTokens int `json:"cpuTierSpaceTokens,omitempty"`
 	// GPUSpaceFraction and CPUTierSpaceFraction are the shares of each space
-	// the scheduler fills, in (0, 1]. They default to 0.80 and 0.95.
+	// the scheduler fills, in (0, 1]. Both default to 0.80.
 	GPUSpaceFraction     float64 `json:"gpuSpaceFraction,omitempty"`
 	CPUTierSpaceFraction float64 `json:"cpuTierSpaceFraction,omitempty"`
 	// BlockSizeTokens is the number of tokens per block in the scheduler's

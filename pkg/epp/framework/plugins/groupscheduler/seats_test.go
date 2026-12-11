@@ -257,7 +257,7 @@ func TestPlacement(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			params := tt.params
 			if params == "" {
-				params = `{"blockSizeTokens":4,"cpuTierSpaceTokens":400}`
+				params = `{"blockSizeTokens":4,"cpuTierSpaceTokens":400,"cpuTierSpaceFraction":0.95}`
 			}
 			g := newTestScheduler(t, params)
 			blocksOf := func(tokens []uint32) promptBlocks {
@@ -284,7 +284,7 @@ func TestPlacement(t *testing.T) {
 				}
 			}
 			th := &thread{}
-			seated := g.seatOnBestPod(th, blocksOf(tt.tokens))
+			seated := g.seatOnBestPod(th, blocksOf(tt.tokens), func(*pod) bool { return true })
 			got := ""
 			if th.seat != nil {
 				got = th.seat.endpoint.GetMetadata().ID.Name

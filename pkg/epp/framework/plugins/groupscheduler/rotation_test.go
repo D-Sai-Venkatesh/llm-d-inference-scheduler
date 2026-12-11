@@ -49,6 +49,7 @@ func TestRotation(t *testing.T) {
 		pods             int
 		steps            []trafficStep
 		wantSeatedBlocks int
+		check            func(t *testing.T, g *GroupScheduler)
 	}{
 		{
 			name:             "quantum_done_session_leaves_for_a_waiter_seated_in_the_same_pass",
@@ -232,7 +233,7 @@ func TestRotation(t *testing.T) {
 			wantSeatedBlocks: 40,
 		},
 		{
-			name:   "session_seated_the_longest_goes_first",
+			name:   "on_a_tie_the_session_seated_longer_goes",
 			params: `"quantum":1`,
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
@@ -268,15 +269,143 @@ func TestRotation(t *testing.T) {
 			wantSeatedBlocks: 90,
 		},
 		{
-			name: "seat_is_given_up_on_the_best_pod_that_has_one_to_give",
+			name:   "session_with_the_most_completed_requests_goes_first",
+			params: `"quantum":1`,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
+				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)), ended(3, "B1"),
+				pick(4, "B2", queued("B2", "B", tokenRange(301, 460), 4)), ended(5, "B2"),
+				pick(6, "W1", queued("W1", "W", waiter, 6)),
+			},
+			wantSeatedBlocks: 60,
+		},
+		{
+			name:   "over_budget_pod_gives_up_the_session_with_the_most_completed_requests_mid_quantum",
+			params: `"quantum":8`,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)), ended(1, "A1"),
+				pick(2, "B1", queued("B1", "B", tokenRange(301, 460), 2)), ended(3, "B1"),
+				pick(4, "B2", queued("B2", "B", tokenRange(301, 460), 4)),
+				{at: 5, ended: "B2", outputTokens: 40},
+				pick(6, ""),
+			},
+			wantSeatedBlocks: 50,
+		},
+		{
+			name:   "over_budget_pod_keeps_its_only_session",
+			params: `"quantum":8`,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)),
+				pick(1, "A-sub1", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(301, 460), arrived: 1}),
+				{at: 2, ended: "A-sub1", outputTokens: 40},
+				pick(3, ""),
+			},
+			wantSeatedBlocks: 90,
+		},
+		{
+			// S's threads A and B cannot share a pod. Pod p1 leaves, so A's
+			// request heads S's queue and fits nowhere, with B's waiting behind
+			// it; B's seat goes once B has been quiet for the idle time.
+			name:   "own_thread_with_requests_behind_the_head_counts_as_idle",
+			params: `"cpuTierSpaceTokens":4000,"cpuTierSpaceFraction":0.8,"quantum":8`,
+			pods:   2,
+			steps: []trafficStep{
+				pick(0, "A0", queuedRequest{id: "A0", agent: "S", thread: "A", tokens: tokenRange(1, 2000)}),
+				pick(1, "B0", queuedRequest{id: "B0", agent: "S", thread: "B", tokens: tokenRange(100001, 102000), arrived: 1}),
+				ended(3, "A0"), ended(3, "B0"),
+				{at: 5, arrives: &queuedRequest{id: "A1", agent: "S", thread: "A", tokens: tokenRange(1, 2004), arrived: 5}},
+				{at: 6, arrives: &queuedRequest{id: "B1", agent: "S", thread: "B", tokens: tokenRange(100001, 102004), arrived: 6}},
+				{at: 7, removePod: "p1"},
+				pick(8, "", queuedRequest{id: "A1", agent: "S", thread: "A", tokens: tokenRange(1, 2004), arrived: 5},
+					queued("W0", "W", tokenRange(200001, 200400), 8)),
+				pick(30, "W0", queuedRequest{id: "A1", agent: "S", thread: "A", tokens: tokenRange(1, 2004), arrived: 5},
+					queued("W0", "W", tokenRange(200001, 200400), 8)),
+				pick(31, "A1", queuedRequest{id: "A1", agent: "S", thread: "A", tokens: tokenRange(1, 2004), arrived: 5}),
+			},
+			wantSeatedBlocks: 601,
+		},
+		{
+			name: "waiting_session_claims_the_pod_it_is_least_short_on",
+			pods: 2,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", big, 0)),
+				pick(1, "B1", queued("B1", "B", tokenRange(301, 620), 1)), ended(2, "B1"),
+				pick(3, "B2", queued("B2", "B", tokenRange(301, 620), 3)), ended(4, "B2"),
+				pick(5, "W1", queued("W1", "W", tokenRange(701, 780), 5)),
+			},
+			wantSeatedBlocks: 110,
+		},
+		{
+			name: "seats_are_given_up_only_on_the_claimed_pod",
 			pods: 2,
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)),
 				pick(1, "B1", queued("B1", "B", tokenRange(301, 660), 1)), ended(2, "B1"),
 				pick(3, "B2", queued("B2", "B", tokenRange(301, 660), 3)), ended(4, "B2"),
-				pick(5, "W1", queued("W1", "W", tokenRange(701, 740), 5)),
+				pick(5, "", queued("W1", "W", waiter, 5)),
 			},
-			wantSeatedBlocks: 100,
+			wantSeatedBlocks: 180,
+		},
+		{
+			name: "claim_is_kept_when_another_pod_becomes_less_short",
+			pods: 2,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 320), 0)),
+				pick(1, "B1", queued("B1", "B", tokenRange(301, 640), 1)),
+				pick(2, "", queued("W1", "W", tokenRange(701, 780), 2)),
+				{at: 3, ended: "A1", outputTokens: 40}, ended(4, "B1"),
+				pick(5, "B2", queued("W1", "W", tokenRange(701, 780), 2), queued("B2", "B", tokenRange(301, 640), 5)), ended(6, "B2"),
+				pick(7, "", queued("W1", "W", tokenRange(701, 780), 2)),
+			},
+			wantSeatedBlocks: 165,
+		},
+		{
+			name: "waiting_session_behind_a_claim_is_seated_on_another_pod",
+			pods: 2,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)),
+				pick(1, "B1", queued("B1", "B", tokenRange(301, 540), 1)),
+				pick(2, "X1", queued("W1", "W", tokenRange(701, 900), 2), queued("X1", "X", tokenRange(1001, 1120), 2)),
+			},
+			wantSeatedBlocks: 140,
+		},
+		{
+			name: "claimed_pod_takes_no_other_thread",
+			pods: 2,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", tokenRange(1, 200), 0)),
+				pick(1, "B1", queued("B1", "B", tokenRange(301, 640), 1)),
+				pick(2, "", queued("W1", "W", tokenRange(701, 900), 2), queued("X1", "X", tokenRange(1001, 1120), 2)),
+			},
+			wantSeatedBlocks: 135,
+		},
+		{
+			name: "abandoned_waiter_releases_its_claim",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", big, 0)),
+				pick(2, "", queued("W1", "W", waiter, 2)),
+				{at: 3, abandoned: "W1"},
+				pick(4, "X1", queued("X1", "X", tokenRange(601, 616), 4)),
+			},
+			wantSeatedBlocks: 94,
+		},
+		{
+			name: "pod_reopens_once_its_claimer_is_seated",
+			steps: append(quantumDone[:4:4],
+				pick(4, "W1", queued("W1", "W", waiter, 4), queued("X1", "X", tokenRange(601, 616), 4))),
+			wantSeatedBlocks: 14,
+		},
+		{
+			name: "removed_pod_drops_its_claim",
+			pods: 2,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", big, 0)),
+				pick(1, "B1", queued("B1", "B", tokenRange(301, 660), 1)),
+				pick(2, "", queued("W1", "W", waiter, 2)),
+				{at: 3, removePod: "p1"},
+			},
+			wantSeatedBlocks: 90,
+			check:            func(t *testing.T, g *GroupScheduler) { require.Empty(t, g.claims) },
 		},
 		{
 			name: "session_of_a_removed_pod_rejoins_at_the_removal",
@@ -286,14 +415,14 @@ func TestRotation(t *testing.T) {
 				pick(1, "B1", queued("B1", "B", tokenRange(301, 316), 1)),
 				ended(2, "A1"), ended(2, "B1"),
 				{at: 10, removePod: "p1"},
-				pick(11, "Y1", queued("A2", "A", tokenRange(1, 16), 5), queued("Y1", "Y", tokenRange(601, 616), 8)),
+				pick(11, "Y1", queued("A2", "A", tokenRange(1, 200), 5), queued("Y1", "Y", tokenRange(601, 800), 8)),
 			},
-			wantSeatedBlocks: 8,
+			wantSeatedBlocks: 54,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			params := []string{`"blockSizeTokens":4`, `"cpuTierSpaceTokens":400`, `"gpuSpaceTokens":40000`, `"quantum":2`}
+			params := []string{`"blockSizeTokens":4`, `"cpuTierSpaceTokens":400`, `"cpuTierSpaceFraction":0.95`, `"gpuSpaceTokens":40000`, `"quantum":2`}
 			if tt.params != "" {
 				params = append(params, tt.params)
 			}
@@ -309,6 +438,9 @@ func TestRotation(t *testing.T) {
 				seated += p.seatedSpace.numBlocksUsed()
 			}
 			require.Equal(t, tt.wantSeatedBlocks, seated)
+			if tt.check != nil {
+				tt.check(t, g)
+			}
 		})
 	}
 }

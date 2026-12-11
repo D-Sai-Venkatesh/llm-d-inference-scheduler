@@ -20,9 +20,9 @@ import (
 	"time"
 )
 
-// A seated session keeps its seats until room is needed: for the first waiting
-// session, or on a pod over its seat budget. Only then does one seat that may
-// be given up go, chosen by chooseVictim.
+// A seated session keeps its seats until room is needed: for a thread that
+// fits on no pod, or on a pod over its seat budget. Only then does one seat go,
+// chosen by chooseVictim.
 
 // quantumDone reports whether the session has had its quantum, so that it may
 // be asked to give its seats to a waiting session.
@@ -30,40 +30,53 @@ func (g *GroupScheduler) quantumDone(s *session) bool {
 	return s.numCompletedRequestsSinceSeated >= g.cfg.Quantum
 }
 
-// isIdle reports whether the thread's seat may be given to another: it has
-// nothing waiting or running, and no activity for the idle time.
-func (g *GroupScheduler) isIdle(t *thread, now time.Time) bool {
-	return t.numWaitingRequests == 0 && t.numRunningRequests == 0 &&
+// isIdle reports whether the thread's seat may be given up for a thread of
+// asker: it has nothing running and no activity for the idle time, and nothing
+// waiting unless it is one of asker's own threads, whose waiting requests wait
+// behind asker's thread and cannot run before it.
+func (g *GroupScheduler) isIdle(t *thread, asker *session, now time.Time) bool {
+	return t.numRunningRequests == 0 && (t.numWaitingRequests == 0 || t.session == asker) &&
 		now.Sub(t.lastActivityAt).Seconds() >= g.cfg.IdleSeconds
 }
 
 // victim is a seat that may be given up: an idle thread's, or all the seats of
-// a session whose quantum is done.
+// a session.
 type victim struct {
 	thread  *thread
 	session *session
 }
 
 // chooseVictim returns the seat to give up on pod p: the idle thread seated
-// there that has been idle the longest; else, of the sessions other than
-// protected whose quantum is done and that have a thread seated there, the one
-// seated the longest. It reports false when no seat on p may be given up.
-func (g *GroupScheduler) chooseVictim(p *pod, protected *session, now time.Time) (victim, bool) {
+// there that has been idle the longest; else, of the sessions other than asker
+// with a thread seated there, the one with the most requests completed since it
+// was seated, or of those the one seated the longest. To seat a thread of
+// asker, that session must have completed its quantum. On a pod over its seat
+// budget, which has no asker, it need not, but the pod's only session keeps
+// its seats: the pod took it when empty, and would take it back. It reports
+// false when no seat on p may be given up.
+func (g *GroupScheduler) chooseVictim(p *pod, asker *session, overBudget bool, now time.Time) (victim, bool) {
 	var idle *thread
-	var done *session
+	var leaver *session
+	sessions := map[*session]struct{}{}
 	for t := range p.seatedThreads {
-		if g.isIdle(t, now) && (idle == nil || t.lastActivityAt.Before(idle.lastActivityAt)) {
+		s := t.session
+		sessions[s] = struct{}{}
+		if g.isIdle(t, asker, now) && (idle == nil || t.lastActivityAt.Before(idle.lastActivityAt)) {
 			idle = t
 		}
-		if s := t.session; s != protected && g.quantumDone(s) && (done == nil || s.seatingNumber < done.seatingNumber) {
-			done = s
+		if s == asker || (!overBudget && !g.quantumDone(s)) {
+			continue
+		}
+		if leaver == nil || s.numCompletedRequestsSinceSeated > leaver.numCompletedRequestsSinceSeated ||
+			(s.numCompletedRequestsSinceSeated == leaver.numCompletedRequestsSinceSeated && s.seatingNumber < leaver.seatingNumber) {
+			leaver = s
 		}
 	}
 	switch {
 	case idle != nil:
 		return victim{thread: idle}, true
-	case done != nil:
-		return victim{session: done}, true
+	case leaver != nil && (!overBudget || len(sessions) > 1):
+		return victim{session: leaver}, true
 	}
 	return victim{}, false
 }
@@ -76,7 +89,11 @@ func (g *GroupScheduler) giveUp(v victim, now time.Time, trigger string) {
 		g.releaseSeat(v.thread, now)
 		return
 	}
-	g.metrics.seatsGivenUp.WithLabelValues(victimQuantumDone, trigger).Inc()
+	label := victimMidQuantum
+	if g.quantumDone(v.session) {
+		label = victimQuantumDone
+	}
+	g.metrics.seatsGivenUp.WithLabelValues(label, trigger).Inc()
 	for _, t := range v.session.threads {
 		if t.seat != nil {
 			g.releaseSeat(t, now)
@@ -110,29 +127,12 @@ func (g *GroupScheduler) giveUpSeatOnOverBudgetPod(now time.Time) bool {
 		if !g.isOverBudget(p) {
 			continue
 		}
-		if v, ok := g.chooseVictim(p, nil, now); ok {
+		if v, ok := g.chooseVictim(p, nil, true, now); ok {
 			g.giveUp(v, now, triggerOverBudget)
 			return true
 		}
 	}
 	return false
-}
-
-// giveUpSeatFor gives up one seat for a thread with these blocks that fits
-// nowhere, on the best pod for it that has a seat to give up other than
-// protected's, and reports whether it did. Room is needed for trigger.
-func (g *GroupScheduler) giveUpSeatFor(blocks promptBlocks, protected *session, trigger string, now time.Time) bool {
-	hasVictim := func(c podChoice) bool {
-		_, ok := g.chooseVictim(c.pod, protected, now)
-		return ok
-	}
-	c := g.choosePod(blocks, hasVictim)
-	if c.pod == nil {
-		return false
-	}
-	v, _ := g.chooseVictim(c.pod, protected, now)
-	g.giveUp(v, now, trigger)
-	return true
 }
 
 // startQuantum records that a waiting session got its first seat.

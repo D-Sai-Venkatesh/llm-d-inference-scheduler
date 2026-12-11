@@ -64,7 +64,10 @@ type GroupScheduler struct {
 	waitingRequests map[string]*waitingRequest
 	runningRequests map[string]*runningRequest
 	// heldTurns is keyed by turn key.
-	heldTurns     map[string]*heldTurn
+	heldTurns map[string]*heldTurn
+	// claims holds, for each thread that fit on no pod, the pod it claimed to
+	// make room on, which no other thread is seated on meanwhile.
+	claims        map[*thread]*pod
 	numDispatches uint64
 	numSeatings   uint64
 	lastCleanupAt time.Time
@@ -97,6 +100,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		waitingRequests: map[string]*waitingRequest{},
 		runningRequests: map[string]*runningRequest{},
 		heldTurns:       map[string]*heldTurn{},
+		claims:          map[*thread]*pod{},
 		now:             time.Now,
 	}
 	instance := name

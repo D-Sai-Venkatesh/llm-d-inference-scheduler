@@ -142,7 +142,7 @@ func TestServing(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			params := []string{`"blockSizeTokens":4`, `"gpuSpaceTokens":400`, `"cpuTierSpaceTokens":40000`}
+			params := []string{`"blockSizeTokens":4`, `"gpuSpaceTokens":400`, `"cpuTierSpaceTokens":40000`, `"cpuTierSpaceFraction":0.95`}
 			if tt.params != "" {
 				params = append(params, tt.params)
 			}

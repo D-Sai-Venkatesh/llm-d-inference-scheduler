@@ -89,6 +89,14 @@ type thread struct {
 	blocksOnSeat [][]prefixhash.BlockHash
 }
 
+// waitingRequest is a tracked request that arrived and that flow control has
+// not dispatched yet.
+type waitingRequest struct {
+	session *session
+	thread  *thread
+	call    trackedCall
+}
+
 // runningRequest is a dispatched request that has not ended yet.
 type runningRequest struct {
 	session *session
@@ -150,9 +158,9 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 // to, which now holds them, and moves the request's GPU space there when the
 // pod is not the one it counts on. A request the group does not track is
 // skipped, and a prefill call takes no GPU space to move. A tracked request
-// that Pick did not dispatch starts running here: flow control dispatched it
-// in place of the head Pick chose, which a call that sorts first can do when it
-// arrives in between, or the plugin is not the band's fairness policy.
+// that is not running left flow control without a dispatch reservation: the
+// plugin is not the saturation detector of the request's priority band, or flow
+// control is off. It is not counted.
 func (g *GroupScheduler) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	target := result.PrimaryEndpoint()
 	if request == nil || target == nil || target.GetMetadata() == nil {
@@ -171,20 +179,15 @@ func (g *GroupScheduler) PreRequest(ctx context.Context, request *fwksched.Infer
 	}
 	r := g.runningRequests[request.RequestID]
 	if r == nil {
-		h := g.headOf(request, nil, g.now())
-		if !h.tracked {
-			return nil
-		}
-		g.warnDispatchedWithoutPick.Do(func() {
-			log.FromContext(ctx).Info("A request was dispatched without the group scheduler choosing it, so it counts " +
-				"from now on. A call that arrives while flow control dispatches can cause this rarely; on every " +
-				"request it means the plugin is not the fairness policy of the request's priority band")
+		g.removeWaiting(request.RequestID)
+		g.warnNotReserved.Do(func() {
+			log.FromContext(ctx).Info("A request reached a pod without a dispatch reservation, so the group does not count it: " +
+				"the plugin must be the fairness policy, the ordering policy and the saturation detector of the " +
+				"request's priority band, with flow control on")
 		})
-		g.startRunning(h)
-		r = g.runningRequests[request.RequestID]
+		return nil
 	}
 	r.podChosen = true
-	delete(g.notSentRequests, request.RequestID)
 	if r.kind == prefillCall {
 		return nil
 	}
@@ -212,13 +215,13 @@ func (g *GroupScheduler) ResponseBody(_ context.Context, request *fwksched.Infer
 }
 
 // RequestAbandoned forgets a request that leaves before it is sent to a pod:
-// one dispatched by flow control and left with no endpoint or refused, or one
-// that never left the queue. A probe refused once its pod was chosen, as the
-// P/D decider refuses it, keeps its GPU space for its turn's decode. A prefill
-// or decode call of a turn that holds GPU space ends the turn when abandoned,
-// since the coordinator then fails it. The request is remembered as
-// abandoned, so that Pick does not dispatch it while flow control still holds
-// it at its queue head, and a second call changes nothing.
+// one that never left the queue, or one dispatched by flow control and left
+// with no endpoint or refused. Pick skips a request that is gone, while flow
+// control still holds it at its queue head. A probe refused once its pod was
+// chosen, as the P/D decider refuses it, keeps its GPU space for its turn's
+// decode. A prefill or decode call of a turn that holds GPU space ends the
+// turn when abandoned, since the coordinator then fails it. A request that is
+// gone already changes nothing, so a second call does nothing.
 func (g *GroupScheduler) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	if request == nil {
 		return
@@ -229,18 +232,15 @@ func (g *GroupScheduler) RequestAbandoned(_ context.Context, request *fwksched.I
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, done := g.abandonedRequests[request.RequestID]; done {
+	r := g.runningRequests[request.RequestID]
+	switch {
+	case r != nil && r.kind == probeCall && r.podChosen && r.turnKey != "":
+		g.holdSpace(g.stopRunning(request.RequestID))
 		return
-	}
-	g.abandonedRequests[request.RequestID] = g.now()
-	if r := g.runningRequests[request.RequestID]; r != nil {
-		if r.kind == probeCall && r.podChosen && r.turnKey != "" {
-			g.holdSpace(g.stopRunning(request.RequestID))
-			return
-		}
+	case r != nil:
 		g.endRunning(request.RequestID)
-	} else if _, t := g.findOrCreateThread(request); t != nil && t.numWaitingRequests > 0 {
-		t.numWaitingRequests--
+	case g.removeWaiting(request.RequestID) == nil:
+		return
 	}
 	if call.ofHeldTurn {
 		g.releaseHold(call.turnKey)

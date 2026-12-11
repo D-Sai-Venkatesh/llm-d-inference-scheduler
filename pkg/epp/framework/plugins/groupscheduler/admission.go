@@ -53,8 +53,9 @@ func (g *GroupScheduler) NewState(context.Context) any { return nil }
 // it if any may be, never one of its own session's, and is tried again; when
 // it still fits nowhere it keeps waiting, and the ones after it are not tried.
 // At most one seat is given up per pass. Then the next request of the admitted
-// sessions under their in-flight cap is chosen by nextToServe. A request the
-// group does not track goes before it when older.
+// sessions is chosen by nextToServe. A request the group does not track goes
+// before it when older. Pick only chooses: a request counts as running once
+// flow control dispatches it, in ReserveDispatch.
 func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
 		return nil, nil //nolint:nilnil
@@ -63,7 +64,6 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	defer g.mu.Unlock()
 	now := g.now()
 	g.cleanUpIfDue(ctx, now)
-	g.stopCountingUnsent(now)
 	g.releaseExpiredHolds(now)
 	gaveUpSeat := g.giveUpSeatOnOverBudgetPod(now)
 	var ofHeldTurn, untracked, waiting *queueHead
@@ -82,9 +82,7 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 				ofHeldTurn = head
 			}
 		case head.session.isAdmitted():
-			if head.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
-				admitted = append(admitted, head)
-			}
+			admitted = append(admitted, head)
 		default:
 			numWaitingSessions++
 			if waiting == nil || head.joinedAdmissionQueueAt().Before(waiting.joinedAdmissionQueueAt()) {
@@ -95,7 +93,6 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	})
 	g.metrics.waitingSessions.Set(float64(numWaitingSessions))
 	if ofHeldTurn != nil {
-		g.startRunning(ofHeldTurn)
 		return ofHeldTurn.queue, nil
 	}
 	newThread, newThreadOfDoneSession := g.oldestNewThreads(admitted)
@@ -113,9 +110,7 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 			numWaitingSessions--
 			g.metrics.admissions.Inc()
 			g.startQuantum(waiting.session)
-			if waiting.session.numRunningRequests < g.cfg.MaxInFlightRequestsPerSession {
-				admitted = append(admitted, waiting)
-			}
+			admitted = append(admitted, waiting)
 		}
 	}
 	if newThreadOfDoneSession != nil && numWaitingSessions == 0 && newThreadOfDoneSession.session.isAdmitted() {
@@ -129,7 +124,6 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	if next == nil {
 		return nil, nil //nolint:nilnil
 	}
-	g.startRunning(next)
 	return next.queue, nil
 }
 
@@ -180,9 +174,10 @@ func (h *queueHead) joinedAdmissionQueueAt() time.Time {
 	return h.enqueued
 }
 
-// queueHeadOf returns the queue's head request, or nil when the queue is empty
-// or its head was abandoned: flow control removes a cancelled request from its
-// queue only at its next sweep. The caller holds g.mu.
+// queueHeadOf returns the queue's head request, tracked when the group tracks
+// it, or nil when the queue is empty or its head is gone: flow control removes
+// a cancelled request from its queue only at its next sweep. The caller holds
+// g.mu.
 func (g *GroupScheduler) queueHeadOf(queue flowcontrol.FlowQueueAccessor) *queueHead {
 	if queue == nil {
 		return nil
@@ -195,25 +190,15 @@ func (g *GroupScheduler) queueHeadOf(queue flowcontrol.FlowQueueAccessor) *queue
 	if request == nil {
 		return nil
 	}
-	if _, abandoned := g.abandonedRequests[request.RequestID]; abandoned {
+	head := &queueHead{queue: queue, requestID: request.RequestID, enqueued: item.EnqueueTime()}
+	if _, tracked := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey); !tracked {
+		return head
+	}
+	w := g.waitingRequests[request.RequestID]
+	if w == nil {
 		return nil
 	}
-	return g.headOf(request, queue, item.EnqueueTime())
-}
-
-// headOf returns the request as the head of queue, enqueued at enqueued,
-// tracked when the group tracks it. The caller holds g.mu.
-func (g *GroupScheduler) headOf(request *fwksched.InferenceRequest, queue flowcontrol.FlowQueueAccessor, enqueued time.Time) *queueHead {
-	head := &queueHead{queue: queue, requestID: request.RequestID, enqueued: enqueued}
-	call, ok := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey)
-	if !ok {
-		return head
-	}
-	s, t := g.findOrCreateThread(request)
-	if t == nil {
-		return head
-	}
-	head.tracked, head.trackedCall, head.session, head.thread = true, call, s, t
+	head.tracked, head.trackedCall, head.session, head.thread = true, w.call, w.session, w.thread
 	return head
 }
 
@@ -222,4 +207,26 @@ func (g *GroupScheduler) headOf(request *fwksched.InferenceRequest, queue flowco
 // dispatching any request, those of admitted sessions included.
 func (g *GroupScheduler) Saturation(context.Context, []fwkdl.Endpoint) float64 {
 	return 0
+}
+
+// ReserveDispatch starts running the waiting request with this id: flow
+// control calls it as the request leaves its queue, with the id of the request
+// that really left, which is the head Pick chose unless flow control swept that
+// head away in between. It reports whether the request was waiting; one that is
+// gone, or that the group does not track, changes nothing.
+func (g *GroupScheduler) ReserveDispatch(requestID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w := g.removeWaiting(requestID)
+	if w == nil {
+		return false
+	}
+	g.startRunning(requestID, w)
+	return true
+}
+
+// ReleaseDispatch does nothing: a dispatched request keeps counting until it
+// ends or is abandoned, both of which the plugin sees.
+func (g *GroupScheduler) ReleaseDispatch(string) bool {
+	return false
 }

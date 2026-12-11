@@ -36,18 +36,19 @@ import (
 const PluginType = "group-scheduler"
 
 var (
-	_ fwkdl.Registrant               = &GroupScheduler{}
-	_ fwkdl.EndpointExtractor        = &GroupScheduler{}
-	_ fwkplugin.ConsumerPlugin       = &GroupScheduler{}
-	_ fwkplugin.ProducerPlugin       = &GroupScheduler{}
-	_ fwkrh.RequestHeaderProcessor   = &GroupScheduler{}
-	_ flowcontrol.FairnessPolicy     = &GroupScheduler{}
-	_ flowcontrol.OrderingPolicy     = &GroupScheduler{}
-	_ flowcontrol.SaturationDetector = &GroupScheduler{}
-	_ fwksched.Filter                = &GroupScheduler{}
-	_ fwkrh.PreRequest               = &GroupScheduler{}
-	_ fwkrh.ResponseBodyProcessor    = &GroupScheduler{}
-	_ fwkrh.RequestAbandoned         = &GroupScheduler{}
+	_ fwkdl.Registrant                       = &GroupScheduler{}
+	_ fwkdl.EndpointExtractor                = &GroupScheduler{}
+	_ fwkplugin.ConsumerPlugin               = &GroupScheduler{}
+	_ fwkplugin.ProducerPlugin               = &GroupScheduler{}
+	_ fwkrh.RequestHeaderProcessor           = &GroupScheduler{}
+	_ flowcontrol.FairnessPolicy             = &GroupScheduler{}
+	_ flowcontrol.OrderingPolicy             = &GroupScheduler{}
+	_ flowcontrol.SaturationDetector         = &GroupScheduler{}
+	_ flowcontrol.DispatchReservationTracker = &GroupScheduler{}
+	_ fwksched.Filter                        = &GroupScheduler{}
+	_ fwkrh.PreRequest                       = &GroupScheduler{}
+	_ fwkrh.ResponseBodyProcessor            = &GroupScheduler{}
+	_ fwkrh.RequestAbandoned                 = &GroupScheduler{}
 )
 
 type GroupScheduler struct {
@@ -57,27 +58,23 @@ type GroupScheduler struct {
 	mu       sync.Mutex
 	pods     map[fwkdl.ID]*pod
 	sessions map[string]*session
-	// runningRequests is keyed by request id.
+	// A tracked request is waiting from its arrival until flow control
+	// dispatches it, then running until it ends; a request in neither is gone.
+	// Both maps are keyed by request id.
+	waitingRequests map[string]*waitingRequest
 	runningRequests map[string]*runningRequest
 	// heldTurns is keyed by turn key.
-	heldTurns map[string]*heldTurn
-	// notSentRequests holds the ids of the running requests that have not
-	// reached PreRequest yet.
-	notSentRequests map[string]struct{}
-	// abandonedRequests holds the ids of the tracked requests that were
-	// abandoned, with when: flow control can leave a cancelled request at its
-	// queue head for a while, and Pick must not dispatch it.
-	abandonedRequests map[string]time.Time
-	numDispatches     uint64
-	numSeatings       uint64
-	lastCleanupAt     time.Time
+	heldTurns     map[string]*heldTurn
+	numDispatches uint64
+	numSeatings   uint64
+	lastCleanupAt time.Time
 	// now is the clock, settable in tests.
 	now     func() time.Time
 	metrics *metrics
 
 	warnRequestWithoutTokens   sync.Once
 	warnPrefillWithoutHeldTurn sync.Once
-	warnDispatchedWithoutPick  sync.Once
+	warnNotReserved            sync.Once
 }
 
 // Factory builds a GroupScheduler from its parameters, and registers its
@@ -93,15 +90,14 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		return nil, fmt.Errorf("invalid parameters of the '%s' plugin: %w", PluginType, err)
 	}
 	g := &GroupScheduler{
-		typedName:         fwkplugin.TypedName{Type: PluginType, Name: name},
-		cfg:               cfg,
-		pods:              map[fwkdl.ID]*pod{},
-		sessions:          map[string]*session{},
-		runningRequests:   map[string]*runningRequest{},
-		heldTurns:         map[string]*heldTurn{},
-		notSentRequests:   map[string]struct{}{},
-		abandonedRequests: map[string]time.Time{},
-		now:               time.Now,
+		typedName:       fwkplugin.TypedName{Type: PluginType, Name: name},
+		cfg:             cfg,
+		pods:            map[fwkdl.ID]*pod{},
+		sessions:        map[string]*session{},
+		waitingRequests: map[string]*waitingRequest{},
+		runningRequests: map[string]*runningRequest{},
+		heldTurns:       map[string]*heldTurn{},
+		now:             time.Now,
 	}
 	instance := name
 	if instance == "" {

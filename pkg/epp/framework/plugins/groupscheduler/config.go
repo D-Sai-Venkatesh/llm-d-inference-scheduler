@@ -22,18 +22,13 @@ import (
 )
 
 const (
-	defaultGPUSpaceFraction              = 0.80
-	defaultCPUTierSpaceFraction          = 0.95
-	defaultBlockSizeTokens               = 64
-	defaultMaxInFlightRequestsPerSession = 64
-	defaultQuantum                       = 8
-	defaultIdleSeconds                   = 20
-	defaultForgetAfterSeconds            = 3600
-	defaultRunningRequestTimeoutSeconds  = 9300
-	defaultCleanupIntervalSeconds        = 60
-
-	servingOrderLeastRecentlyServed = "leastRecentlyServed"
-	servingOrderFCFS                = "fcfs"
+	defaultGPUSpaceFraction             = 0.80
+	defaultCPUTierSpaceFraction         = 0.95
+	defaultBlockSizeTokens              = 64
+	defaultQuantum                      = 8
+	defaultIdleSeconds                  = 20
+	defaultForgetAfterSeconds           = 3600
+	defaultRunningRequestTimeoutSeconds = 9300
 )
 
 // config holds the plugin parameters. A space left at zero is taken from what
@@ -49,19 +44,9 @@ type config struct {
 	// the scheduler fills, in (0, 1]. They default to 0.80 and 0.95.
 	GPUSpaceFraction     float64 `json:"gpuSpaceFraction,omitempty"`
 	CPUTierSpaceFraction float64 `json:"cpuTierSpaceFraction,omitempty"`
-	// MaxNumSeqs is the model server's limit on running requests. When zero
-	// only the KV spaces limit dispatch.
-	MaxNumSeqs int `json:"maxNumSeqs,omitempty"`
 	// BlockSizeTokens is the number of tokens per block in the scheduler's
 	// index. It need not match the model server's block size.
 	BlockSizeTokens int `json:"blockSizeTokens,omitempty"`
-	// MaxInFlightRequestsPerSession bounds how many requests of one session
-	// may run at once. It defaults to 64.
-	MaxInFlightRequestsPerSession int `json:"maxInFlightRequestsPerSession,omitempty"`
-	// ServingOrder orders the requests waiting on one pod:
-	// "leastRecentlyServed", the default, serves the session served longest ago
-	// first; "fcfs" serves the request that arrived first.
-	ServingOrder string `json:"servingOrder,omitempty"`
 	// Quantum is how many of a session's requests complete, counted from when
 	// it is seated, before it may be asked to give its seats to a waiting
 	// session. It defaults to 8.
@@ -79,9 +64,6 @@ type config struct {
 	// one still running then is taken as lost, its end unseen, and stops
 	// counting. It defaults to 9300.
 	RunningRequestTimeoutSeconds float64 `json:"runningRequestTimeoutSeconds,omitempty"`
-	// CleanupIntervalSeconds is how often the scheduler looks for lost requests
-	// and for sessions and threads to forget. It defaults to 60.
-	CleanupIntervalSeconds float64 `json:"cleanupIntervalSeconds,omitempty"`
 }
 
 func defaultConfig() config {
@@ -90,19 +72,16 @@ func defaultConfig() config {
 		CPUTierSpaceFraction: defaultCPUTierSpaceFraction,
 		BlockSizeTokens:      defaultBlockSizeTokens,
 
-		MaxInFlightRequestsPerSession: defaultMaxInFlightRequestsPerSession,
-		ServingOrder:                  servingOrderLeastRecentlyServed,
-		Quantum:                       defaultQuantum,
-		IdleSeconds:                   defaultIdleSeconds,
-		ForgetAfterSeconds:            defaultForgetAfterSeconds,
-		RunningRequestTimeoutSeconds:  defaultRunningRequestTimeoutSeconds,
-		CleanupIntervalSeconds:        defaultCleanupIntervalSeconds,
+		Quantum:                      defaultQuantum,
+		IdleSeconds:                  defaultIdleSeconds,
+		ForgetAfterSeconds:           defaultForgetAfterSeconds,
+		RunningRequestTimeoutSeconds: defaultRunningRequestTimeoutSeconds,
 	}
 }
 
 func (c config) validate() error {
-	if c.GPUSpaceTokens < 0 || c.CPUTierSpaceTokens < 0 || c.MaxNumSeqs < 0 {
-		return errors.New("gpuSpaceTokens, cpuTierSpaceTokens and maxNumSeqs must not be negative")
+	if c.GPUSpaceTokens < 0 || c.CPUTierSpaceTokens < 0 {
+		return errors.New("gpuSpaceTokens and cpuTierSpaceTokens must not be negative")
 	}
 	if c.GPUSpaceFraction <= 0 || c.GPUSpaceFraction > 1 {
 		return fmt.Errorf("gpuSpaceFraction must be in (0, 1], got %v", c.GPUSpaceFraction)
@@ -113,18 +92,11 @@ func (c config) validate() error {
 	if c.BlockSizeTokens <= 0 {
 		return fmt.Errorf("blockSizeTokens must be positive, got %d", c.BlockSizeTokens)
 	}
-	if c.MaxInFlightRequestsPerSession <= 0 {
-		return fmt.Errorf("maxInFlightRequestsPerSession must be positive, got %d", c.MaxInFlightRequestsPerSession)
-	}
 	if c.Quantum <= 0 || c.IdleSeconds <= 0 {
 		return fmt.Errorf("quantum and idleSeconds must be positive, got %d and %v", c.Quantum, c.IdleSeconds)
 	}
-	if c.ForgetAfterSeconds <= 0 || c.RunningRequestTimeoutSeconds <= 0 || c.CleanupIntervalSeconds <= 0 {
-		return errors.New("forgetAfterSeconds, runningRequestTimeoutSeconds and cleanupIntervalSeconds must be positive")
-	}
-	if _, ok := servingOrders[c.ServingOrder]; !ok {
-		return fmt.Errorf("servingOrder must be %q or %q, got %q",
-			servingOrderLeastRecentlyServed, servingOrderFCFS, c.ServingOrder)
+	if c.ForgetAfterSeconds <= 0 || c.RunningRequestTimeoutSeconds <= 0 {
+		return errors.New("forgetAfterSeconds and runningRequestTimeoutSeconds must be positive")
 	}
 	return nil
 }

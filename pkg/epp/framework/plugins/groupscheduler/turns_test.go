@@ -30,9 +30,8 @@ import (
 
 // TestTurns plays the calls a coordinator makes for disaggregated turns, with
 // 4-token blocks, a seat budget that never holds a session back, an idle time
-// of 20 s, and on one pod, p1, a GPU budget of 20 blocks and room for two
-// running requests: a 12-block prompt fits beside a 4-block one, but not
-// beside another 12-block one.
+// of 20 s, and on one pod, p1, a GPU budget of 20 blocks: a 12-block prompt
+// fits beside a 4-block one, but not beside another 12-block one.
 func TestTurns(t *testing.T) {
 	a, b := tokenRange(1, 48), tokenRange(1001, 1048)
 	small := func(n uint32) []uint32 { return tokenRange(n*1000, n*1000+15) }
@@ -90,6 +89,9 @@ func TestTurns(t *testing.T) {
 				pick(1, "A-prefill", prefillA), trafficStep{at: 1, sent: "A-prefill", sentTo: "p1"},
 				pick(2, "C-probe", call(probeCall, "C-probe", "C", small(3), 2)),
 			),
+			check: func(t *testing.T, g *GroupScheduler) {
+				require.Equal(t, 2, g.pods[podID("p1")].numRunningRequests, "the hold and C-probe")
+			},
 		},
 		{
 			name:  "hold_expires_after_the_idle_time_with_no_call_in_flight",
@@ -103,9 +105,10 @@ func TestTurns(t *testing.T) {
 			),
 		},
 		{
-			name: "held_decode_dispatched_without_pick_takes_over_at_its_pre_request",
+			name: "held_decode_dispatched_in_place_of_the_chosen_head_takes_over_its_hold",
 			steps: with(
-				trafficStep{at: 2, arrives: &decodeA}, trafficStep{at: 2, sent: "A-decode", sentTo: "p1"},
+				trafficStep{at: 2, arrives: &decodeA}, trafficStep{at: 2, reserved: "A-decode"},
+				trafficStep{at: 2, sent: "A-decode", sentTo: "p1"},
 				trafficStep{at: 3, ended: "A-decode"}, pick(3, "B-probe", probeB),
 			),
 			check: func(t *testing.T, g *GroupScheduler) { require.Empty(t, g.heldTurns) },
@@ -164,7 +167,7 @@ func TestTurns(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":4000,"gpuSpaceTokens":100,"maxNumSeqs":2}`)
+			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":4000,"gpuSpaceTokens":100}`)
 			eps := map[string]*fwkdl.ModelServer{"p1": newTestEndpoint("p1", bylabel.RoleDecode, nil)}
 			require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: eps["p1"]}))
 			newTestTraffic(t, g).run(tt.steps, eps)

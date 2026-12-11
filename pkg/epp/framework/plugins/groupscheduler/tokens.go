@@ -63,12 +63,12 @@ func (g *GroupScheduler) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{trackedCallKey: trackedCall{}}
 }
 
-// RequestHeader learns what the request is and counts it as waiting on its
+// RequestHeader learns what the request is and records it as waiting on its
 // thread. A prefill or decode call that arrives while its turn holds GPU space
 // joins the turn. Any other prefill call, and every encode call, uses no space
 // on a decode pod and goes untracked. Any other request is tracked by the
-// blocks of the prompt token ids it carries; one that carries none goes
-// untracked.
+// blocks of the prompt token ids it carries; one that carries none, or that
+// has neither an agent id nor an x-request-id header, goes untracked.
 func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.InferenceRequest) error {
 	if request == nil {
 		return nil
@@ -105,10 +105,12 @@ func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.In
 	call.blocks.prompts, call.blocks.promptTokens = prefixhash.GetBlockHashesWithPromptTokens(ctx, tokenized, g.cfg.BlockSizeTokens, math.MaxInt)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	_, t := g.findOrCreateThread(request)
-	g.countArrival(t)
-	call.seatedOnArrival = t != nil && t.seat != nil
-	request.PutAttribute(trackedCallKey, call)
+	s, t := g.findOrCreateThread(request)
+	if t == nil {
+		return nil
+	}
+	call.seatedOnArrival = t.seat != nil
+	g.addWaiting(request, s, t, call)
 	return nil
 }
 
@@ -126,25 +128,35 @@ func (g *GroupScheduler) joinHeldTurn(request *fwksched.InferenceRequest, call t
 	if h == nil {
 		return false
 	}
-	_, t := g.findOrCreateThread(request)
+	s, t := g.findOrCreateThread(request)
 	if t != h.space.thread {
 		return false
 	}
 	h.numCallsInFlight++
 	h.lastActivityAt = g.now()
 	call.blocks.prompts, call.ofHeldTurn, call.seatedOnArrival = h.space.prompts, true, t.seat != nil
-	request.PutAttribute(trackedCallKey, call)
-	g.countArrival(t)
+	g.addWaiting(request, s, t, call)
 	return true
 }
 
-// countArrival counts a tracked request as waiting on its thread t, when there
-// is one. The caller holds g.mu.
-func (g *GroupScheduler) countArrival(t *thread) {
-	if t != nil {
-		t.numWaitingRequests++
-		t.lastActivityAt = g.now()
+// addWaiting records the request as waiting on its thread t of session s, and
+// marks it with what was learned. The caller holds g.mu.
+func (g *GroupScheduler) addWaiting(request *fwksched.InferenceRequest, s *session, t *thread, call trackedCall) {
+	request.PutAttribute(trackedCallKey, call)
+	g.waitingRequests[request.RequestID] = &waitingRequest{session: s, thread: t, call: call}
+	t.numWaitingRequests++
+	t.lastActivityAt = g.now()
+}
+
+// removeWaiting forgets the waiting request with this id, and returns it, or
+// nil when it is not waiting. The caller holds g.mu.
+func (g *GroupScheduler) removeWaiting(requestID string) *waitingRequest {
+	w := g.waitingRequests[requestID]
+	if w != nil {
+		delete(g.waitingRequests, requestID)
+		w.thread.numWaitingRequests--
 	}
+	return w
 }
 
 // carriedPromptTokens returns the prompt token ids a request carries, as the

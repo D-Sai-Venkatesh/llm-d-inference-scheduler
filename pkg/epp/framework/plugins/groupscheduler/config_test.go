@@ -30,15 +30,11 @@ func TestFactoryRejectsInvalidParameters(t *testing.T) {
 		params string
 	}{
 		{name: "negative_gpu_space", params: `{"gpuSpaceTokens":-1}`},
-		{name: "negative_max_num_seqs", params: `{"maxNumSeqs":-1}`},
 		{name: "zero_gpu_space_fraction", params: `{"gpuSpaceFraction":0}`},
 		{name: "cpu_tier_space_fraction_above_one", params: `{"cpuTierSpaceFraction":1.5}`},
 		{name: "zero_block_size", params: `{"blockSizeTokens":0}`},
-		{name: "zero_in_flight_cap", params: `{"maxInFlightRequestsPerSession":0}`},
-		{name: "unknown_serving_order", params: `{"servingOrder":"lifo"}`},
 		{name: "zero_quantum", params: `{"quantum":0}`},
 		{name: "negative_idle_time", params: `{"idleSeconds":-1}`},
-		{name: "zero_cleanup_interval", params: `{"cleanupIntervalSeconds":0}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

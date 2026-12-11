@@ -179,3 +179,16 @@ func TestRequestLifecycle(t *testing.T) {
 		})
 	}
 }
+
+// TestRequestWithoutIdentity checks that a request with neither an agent id
+// nor an x-request-id header goes untracked, so Pick treats it as any request
+// it does not track instead of waiting for a record it never gets.
+func TestRequestWithoutIdentity(t *testing.T) {
+	g := newTestScheduler(t, "")
+	r := &fwksched.InferenceRequest{RequestID: "r1", Headers: map[string]string{},
+		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{{1, 2, 3}})}}
+	require.NoError(t, g.RequestHeader(t.Context(), r))
+	_, tracked := fwksched.ReadRequestAttribute[trackedCall](r, trackedCallKey)
+	require.False(t, tracked)
+	require.Empty(t, g.waitingRequests)
+}

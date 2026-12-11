@@ -82,7 +82,8 @@ func (tr *testTraffic) arrive(h queuedRequest) *fwksched.InferenceRequest {
 
 // pick runs Pick over a band whose queue heads are the given requests, and
 // returns the id of the request whose queue Pick chose, or "" when it chose
-// none.
+// none. As flow control does, it then dispatches the chosen queue's head,
+// reserving it.
 func (tr *testTraffic) pick(heads ...queuedRequest) string {
 	tr.t.Helper()
 	queues := make([]flowcontrol.FlowQueueAccessor, 0, len(heads))
@@ -106,6 +107,7 @@ func (tr *testTraffic) pick(heads ...queuedRequest) string {
 	require.NoError(tr.t, err)
 	for i, q := range queues {
 		if q == picked {
+			tr.g.ReserveDispatch(tr.arrive(heads[i]).RequestID)
 			return heads[i].id
 		}
 	}
@@ -141,7 +143,8 @@ func (tr *testTraffic) abandon(id string) {
 // trafficStep happens at second at. It runs Pick over heads and expects the
 // queue of want, or none when want is empty. Instead, ended ends that
 // request's response with outputTokens, abandoned abandons it, arrives lets a
-// request arrive without reaching the head of its queue, sent sends that
+// request arrive without reaching the head of its queue, reserved has flow
+// control dispatch that request without Pick choosing it, sent sends that
 // request to the pod sentTo, and removePod removes that pod.
 type trafficStep struct {
 	at           int
@@ -151,6 +154,7 @@ type trafficStep struct {
 	outputTokens int
 	abandoned    string
 	arrives      *queuedRequest
+	reserved     string
 	sent         string
 	sentTo       string
 	removePod    string
@@ -168,6 +172,8 @@ func (tr *testTraffic) run(steps []trafficStep, eps map[string]*fwkdl.ModelServe
 			tr.abandon(s.abandoned)
 		case s.arrives != nil:
 			tr.arrive(*s.arrives)
+		case s.reserved != "":
+			tr.g.ReserveDispatch(tr.known(s.reserved).RequestID)
 		case s.sent != "":
 			tr.sendTo(s.sent, s.sentTo)
 		case s.removePod != "":

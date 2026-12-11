@@ -1,7 +1,8 @@
 # Group Scheduler
 
 **Type:** `group-scheduler` (Alpha: the EPP needs `--allow-experimental-plugins`)
-**Interfaces:** `flowcontrol.FairnessPolicy`, `flowcontrol.OrderingPolicy`, `flowcontrol.SaturationDetector`, `scheduling.Filter`,
+**Interfaces:** `flowcontrol.FairnessPolicy`, `flowcontrol.OrderingPolicy`, `flowcontrol.SaturationDetector`,
+`flowcontrol.DispatchReservationTracker`, `scheduling.Filter`,
 `requesthandling.RequestHeaderProcessor`, `requesthandling.PreRequest`,
 `requesthandling.ResponseBodyProcessor`, `requesthandling.RequestAbandoned`
 
@@ -33,11 +34,10 @@ seat back only when a waiting session needs the room.
   only where it fits. It goes before the waiting sessions while its session has not completed its
   `quantum`, and after them once it has, so a session that keeps spawning threads cannot keep
   others out. Until it is seated, its session's later requests wait behind it.
-- **Serving.** On each pod, only the first request in the serving order may go: when it fits in the
-  GPU budget beside the requests running there, and the pod is below `maxNumSeqs`. A request that
-  does not fit holds the pod, so a large context is never overtaken by small ones; with nothing
-  running, any request goes. Across pods, the oldest of the requests that may go goes. A session
-  has at most `maxInFlightRequestsPerSession` requests running.
+- **Serving.** On each pod, only the first request, that of the session served longest ago, may go:
+  when it fits in the GPU budget beside the requests running there. A request that does not fit
+  holds the pod, so a large context is never overtaken by small ones; with nothing running, any
+  request goes. Across pods, the oldest of the requests that may go goes.
 - **Giving seats back.** A seat goes only when room is needed: for a new thread or the first waiting
   session that fits nowhere, or on a pod over its seat budget. Never one of the asking session's own,
   other than its idle threads. At most one goes per dispatch decision: a thread with nothing
@@ -45,10 +45,11 @@ seat back only when a waiting session needs the room.
   completed its `quantum` of requests since it was seated, the longest seated, which leaves as a
   whole. A session that loses its last seat, this way or because its pod is removed, joins the
   admission queue at that moment. Its blocks stay in the pod's cache.
-- **Cleanup.** A request is taken as lost and stops counting when it is dispatched but not sent to a
-  pod within `idleSeconds`, or counts as running for `runningRequestTimeoutSeconds`. A session or
-  thread with no seat, nothing waiting and nothing running is forgotten `forgetAfterSeconds` after
-  its last activity; a session without an agent id, at the next cleanup.
+- **Requests.** A tracked request is waiting from its arrival until flow control dispatches it, then
+  running until its response ends or it is abandoned. A request still running after
+  `runningRequestTimeoutSeconds` is taken as lost and stops counting. A session or thread with no
+  seat, nothing waiting and nothing running is forgotten `forgetAfterSeconds` after its last
+  activity; a session without an agent id, at the next cleanup, which runs every minute.
 - **Disaggregated prefill and decode.** With the coordinator's `conditional-decode` step, a turn's
   first call is a probe: a decode call the P/D decider may refuse with a 412 when the seat caches
   too little of the prompt. The turn waits once, at its probe, which takes GPU space on the seat
@@ -64,7 +65,8 @@ The plugin plays four roles on one state, so their answers cannot disagree. As t
 policy, its `Pick` decides which session's request flow control dispatches next. As the ordering
 policy, it puts the calls of a turn that holds GPU space first in their session's queue, and orders
 the rest first come, first served. As the saturation detector, it reports the pool as never
-saturated, since `Pick` itself holds requests back. As a filter, it sends each request to its
+saturated, since `Pick` itself holds requests back, and counts each request as running when flow
+control dispatches it. As a filter, it sends each request to its
 thread's seat. It reads each request's prompt token ids in `RequestHeader`, before flow control,
 and hashes them into blocks once.
 
@@ -73,7 +75,7 @@ and hashes them into blocks once.
 - **Flow control** with this plugin as the fairness policy, the ordering policy and the saturation
   detector of the band, and a request time-to-live of `0s`: with the default of 60 s, a request that
   waits longer for a seat fails. A missing role is not reported by the configuration; the plugin
-  logs once when a request reaches a pod without its decision. As the saturation detector, the EPP
+  logs once when a request reaches a pod without a dispatch reservation. As the saturation detector, the EPP
   also adds it as a filter to every scheduling profile, so listing it in a profile is optional.
 - **Room in the band's queues**: requests waiting for a seat count against
   `flowControl.defaultPriorityBand.maxRequests` and `maxBytes` (5000 requests and 1 GB by default);
@@ -113,7 +115,6 @@ plugins:
 - type: group-scheduler
   parameters:
     cpuTierSpaceTokens: 1000000   # optional: else the pod's report, else the GPU space
-    maxNumSeqs: 256               # optional: the model server's --max-num-seqs
 - type: max-score-picker
 schedulingProfiles:
 - name: default
@@ -139,15 +140,11 @@ requestHandler:
 | `cpuTierSpaceTokens` | `0` | A pod's CPU tier KV space in tokens. `0` takes the tier the pod reports (vLLM `vllm:kv_offload_config_info`), else the GPU space. |
 | `gpuSpaceFraction` | `0.80` | The share of the GPU space the running requests may take. |
 | `cpuTierSpaceFraction` | `0.95` | The share of the CPU tier space the seated threads may take. |
-| `maxNumSeqs` | `0` | The model server's limit on running requests. `0`: only the spaces limit a pod. |
 | `blockSizeTokens` | `64` | Tokens per block in the scheduler's index. It need not match the model server's block size. |
-| `maxInFlightRequestsPerSession` | `64` | Requests of one session that may run at once. |
-| `servingOrder` | `leastRecentlyServed` | The order a pod serves its waiting requests in: `leastRecentlyServed`, the session served longest ago first, or `fcfs`, the request that arrived first. |
 | `quantum` | `8` | Completed requests, counted from its seating, after which a session may give its seats to a waiting one. |
 | `idleSeconds` | `20` | How long a thread with nothing waiting or running keeps its seat before the seat may be given to another, and how long a turn whose probe was refused holds its GPU space with no call in flight. |
 | `forgetAfterSeconds` | `3600` | How long a session or thread with no seat and nothing waiting or running is remembered. |
 | `runningRequestTimeoutSeconds` | `9300` | How long a request may count as running before it is taken as lost. |
-| `cleanupIntervalSeconds` | `60` | How often lost requests and inactive sessions are looked for. |
 
 ## Observability
 
@@ -166,13 +163,13 @@ Metrics carry the `plugin` label, the plugin's instance name; the per-pod gauges
 | `llm_d_epp_group_scheduler_admissions_total` | Counter | | Sessions seated from the admission queue. |
 | `llm_d_epp_group_scheduler_seats_given_up_total` | Counter | `victim`, `trigger` | Seat give-ups: `victim` is `idle_thread` or `quantum_done` (a session leaving as a whole counts once); `trigger` is `new_thread`, `waiting_session` or `over_budget`. |
 | `llm_d_epp_group_scheduler_untracked_requests_total` | Counter | | Requests that carry no prompt token ids. |
-| `llm_d_epp_group_scheduler_reaped_requests_total` | Counter | | Requests taken as lost: dispatched but not sent to a pod within `idleSeconds`, or without an end for `runningRequestTimeoutSeconds`. It stays at zero unless a request is lost. |
+| `llm_d_epp_group_scheduler_reaped_requests_total` | Counter | | Requests taken as lost: without an end for `runningRequestTimeoutSeconds`. It stays at zero unless an end goes unseen. |
 | `llm_d_epp_group_scheduler_off_seat_requests_total` | Counter | | Requests sent to a pod other than their seat, which signals a configuration where another plugin chooses the pod. |
 | `llm_d_epp_group_scheduler_expired_holds_total` | Counter | | Turns whose probe was refused and whose held GPU space was given back after `idleSeconds` with no call in flight: their decode never came. |
 
 Flow control reports how long requests wait in its queue. The plugin logs once when a request
 carries no prompt token ids, once when a prefill call arrives while its turn holds no space, and
-once when a request reaches a pod without its dispatch decision.
+once when a request reaches a pod without a dispatch reservation.
 
 ## Limitations
 

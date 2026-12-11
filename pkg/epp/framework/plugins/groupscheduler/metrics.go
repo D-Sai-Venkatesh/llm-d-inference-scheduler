@@ -76,7 +76,7 @@ func newMetrics(g *GroupScheduler, instance string) *metrics {
 			ConstLabels: labels,
 		}, []string{metricVictimLabel, metricTriggerLabel}),
 		untrackedRequests: counter("untracked_requests_total", "Requests that carry no prompt token ids, which the group neither admits nor counts."),
-		reapedRequests:    counter("reaped_requests_total", "Requests taken as lost: dispatched but not sent to a pod for the idle time, or counted as running for the running request timeout without an end."),
+		reapedRequests:    counter("reaped_requests_total", "Requests taken as lost: counted as running for the running request timeout without an end."),
 		offSeatRequests:   counter("off_seat_requests_total", "Requests sent to a pod other than their thread's seat."),
 		expiredHolds: counter("expired_holds_total",
 			"GPU space held for a turn whose probe the P/D decider refused, given back because no call of the turn came for the idle time."),

@@ -123,7 +123,7 @@ func TestRotation(t *testing.T) {
 		},
 		{
 			name:   "rotated_session_rejoins_behind_a_session_already_waiting",
-			params: `"quantum":1,"maxInFlightRequestsPerSession":1`,
+			params: `"quantum":1`,
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
 				pick(2, "A2", queued("A2", "A", big, 2)),

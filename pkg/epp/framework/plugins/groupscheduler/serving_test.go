@@ -28,12 +28,14 @@ import (
 
 // servingStep runs Pick over heads and expects the queue of want, or none when
 // want is empty. Instead, ended ends that request's response, abandoned
-// abandons it, and sent sends that request to the pod sentTo.
+// abandons it, reserved has flow control dispatch it again, and sent sends that
+// request to the pod sentTo.
 type servingStep struct {
 	heads     []queuedRequest
 	want      string
 	ended     string
 	abandoned string
+	reserved  string
 	sent      string
 	sentTo    string
 }
@@ -105,19 +107,6 @@ func TestServing(t *testing.T) {
 			wantRunningBlocks: map[string]int{"p1": 75},
 		},
 		{
-			name:   "max_num_seqs_limits_the_pod",
-			params: `"maxNumSeqs":1`,
-			steps:  []servingStep{pick("A1", queued("A1", "A", tokenRange(1, 16), 0)), pick("", queued("B1", "B", tokenRange(301, 316), 1))},
-		},
-		{
-			name:   "session_at_its_in_flight_cap_waits",
-			params: `"maxInFlightRequestsPerSession":1`,
-			steps: []servingStep{
-				pick("A1", queued("A1", "A", tokenRange(1, 16), 0)),
-				pick("", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(101, 116), arrived: 1}),
-			},
-		},
-		{
 			name: "oldest_request_across_pods_goes_first",
 			pods: 2,
 			steps: []servingStep{
@@ -137,18 +126,8 @@ func TestServing(t *testing.T) {
 			},
 		},
 		{
-			name:   "fcfs_serves_the_request_that_arrived_first",
-			params: `"servingOrder":"fcfs"`,
-			steps: []servingStep{
-				pick("A1", queued("A1", "A", tokenRange(1, 16), 0)),
-				pick("B1", queued("B1", "B", tokenRange(301, 316), 1)),
-				ended("A1"), ended("B1"),
-				pick("B2", queued("B2", "B", tokenRange(301, 320), 2), queued("A2", "A", tokenRange(1, 20), 3)),
-			},
-		},
-		{
-			name:              "request_started_twice_counts_once",
-			steps:             []servingStep{pick("A1", a1), pick("A1", a1), ended("A1")},
+			name:              "request_dispatched_twice_counts_once",
+			steps:             []servingStep{pick("A1", a1), {reserved: "A1"}, ended("A1")},
 			wantRunningBlocks: map[string]int{"p1": 0},
 		},
 		{
@@ -180,6 +159,8 @@ func TestServing(t *testing.T) {
 					tr.respond(s.ended, true, 0)
 				case s.abandoned != "":
 					tr.abandon(s.abandoned)
+				case s.reserved != "":
+					tr.g.ReserveDispatch(s.reserved)
 				case s.sentTo != "":
 					tr.sendTo(s.sent, s.sentTo)
 				default:

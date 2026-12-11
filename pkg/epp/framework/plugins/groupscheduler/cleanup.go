@@ -33,6 +33,18 @@ func (g *GroupScheduler) cleanUpIfDue(ctx context.Context, now time.Time) {
 	g.lastCleanupAt = now
 	g.reapLostRequests(ctx, now)
 	g.forgetInactive(now)
+	g.forgetAbandonedRequests(now)
+}
+
+// forgetAbandonedRequests forgets the abandoned requests older than the cleanup
+// interval, which flow control has swept from its queues by then: it does so
+// every second by default.
+func (g *GroupScheduler) forgetAbandonedRequests(now time.Time) {
+	for id, at := range g.abandonedRequests {
+		if now.Sub(at).Seconds() >= g.cfg.CleanupIntervalSeconds {
+			delete(g.abandonedRequests, id)
+		}
+	}
 }
 
 // reapLostRequests stops counting each request that has counted as running for
@@ -50,13 +62,13 @@ func (g *GroupScheduler) reapLostRequests(ctx context.Context, now time.Time) {
 }
 
 // forgetInactive drops each thread with no seat, nothing waiting and nothing
-// running, and no activity for the forget time, and each session left without
-// threads.
+// running, and no activity for the forget time, at once in an anonymous
+// session, and each session left without threads.
 func (g *GroupScheduler) forgetInactive(now time.Time) {
 	for agentID, s := range g.sessions {
 		for threadID, t := range s.threads {
 			if t.seat == nil && t.numWaitingRequests == 0 && t.numRunningRequests == 0 &&
-				now.Sub(t.lastActivityAt).Seconds() >= g.cfg.ForgetAfterSeconds {
+				(s.anonymous || now.Sub(t.lastActivityAt).Seconds() >= g.cfg.ForgetAfterSeconds) {
 				delete(s.threads, threadID)
 			}
 		}

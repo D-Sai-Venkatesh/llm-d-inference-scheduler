@@ -37,6 +37,7 @@ func TestCleanup(t *testing.T) {
 		return trafficStep{at: at, heads: heads, want: want}
 	}
 	ended := func(at int, id string) trafficStep { return trafficStep{at: at, ended: id} }
+	sent := func(at int, id string) trafficStep { return trafficStep{at: at, sent: id, sentTo: "p1"} }
 	unseated := []trafficStep{pick(0, "A1", queued("A1", "A", 0)), ended(1, "A1"), {at: 2, removePod: "p1"}}
 	tests := []struct {
 		name   string
@@ -49,6 +50,8 @@ func TestCleanup(t *testing.T) {
 		// wantCompleted is session A's completed requests since it was seated;
 		// a reaped request is not one.
 		wantCompleted int
+		// wantAbandoned lists the requests remembered as abandoned.
+		wantAbandoned []string
 	}{
 		{
 			name:  "session_without_a_seat_is_forgotten_after_the_forget_time",
@@ -77,7 +80,7 @@ func TestCleanup(t *testing.T) {
 		{
 			name: "thread_without_a_seat_is_forgotten_in_a_session_that_stays",
 			steps: []trafficStep{
-				pick(0, "A1", queued("A1", "A", 0)),
+				pick(0, "A1", queued("A1", "A", 0)), sent(0, "A1"),
 				pick(1, "A-sub1", queuedRequest{id: "A-sub1", agent: "A", thread: "A-sub", tokens: tokenRange(101, 116), arrived: 1}),
 				ended(2, "A-sub1"),
 				{at: 3, removePod: "p2"},
@@ -89,15 +92,62 @@ func TestCleanup(t *testing.T) {
 		},
 		{
 			name:  "request_running_past_the_timeout_stops_counting",
-			steps: []trafficStep{pick(0, "A1", queued("A1", "A", 0)), pick(9300, "")},
+			steps: []trafficStep{pick(0, "A1", queued("A1", "A", 0)), sent(0, "A1"), pick(9300, "")},
 			// The session stays: it is seated.
 			wantThreads: []string{"A/A"},
 		},
 		{
 			name:        "request_running_within_the_timeout_keeps_counting",
-			steps:       []trafficStep{pick(0, "A1", queued("A1", "A", 0)), pick(9000, "")},
+			steps:       []trafficStep{pick(0, "A1", queued("A1", "A", 0)), sent(0, "A1"), pick(9000, "")},
 			wantThreads: []string{"A/A"},
 			wantRunning: []string{"A1"},
+		},
+		{
+			name:        "request_not_sent_to_a_pod_keeps_counting_within_the_idle_time",
+			steps:       []trafficStep{pick(0, "A1", queued("A1", "A", 0)), pick(19, "")},
+			wantThreads: []string{"A/A"},
+			wantRunning: []string{"A1"},
+		},
+		{
+			name:        "request_not_sent_to_a_pod_stops_counting_after_the_idle_time",
+			steps:       []trafficStep{pick(0, "A1", queued("A1", "A", 0)), pick(20, "")},
+			wantThreads: []string{"A/A"},
+		},
+		{
+			name: "abandoned_request_at_its_queue_head_is_not_dispatched",
+			steps: []trafficStep{
+				{at: 0, arrives: &queuedRequest{id: "A1", agent: "A", thread: "A", tokens: tokenRange(1, 16)}},
+				{at: 0, abandoned: "A1"},
+				pick(0, "", queued("A1", "A", 0)),
+			},
+			wantThreads:   []string{"A/A"},
+			wantAbandoned: []string{"A1"},
+		},
+		{
+			name: "abandoned_request_is_forgotten_after_the_cleanup_interval",
+			steps: []trafficStep{
+				{at: 0, arrives: &queuedRequest{id: "A1", agent: "A", thread: "A", tokens: tokenRange(1, 16)}},
+				{at: 0, abandoned: "A1"},
+				pick(0, ""), pick(60, ""),
+			},
+			wantThreads: []string{"A/A"},
+		},
+		{
+			name: "request_dispatched_without_pick_counts_from_its_pre_request",
+			steps: []trafficStep{
+				{at: 0, arrives: &queuedRequest{id: "A1", agent: "A", thread: "A", tokens: tokenRange(1, 16)}},
+				sent(0, "A1"),
+			},
+			wantThreads: []string{"A/A"},
+			wantRunning: []string{"A1"},
+		},
+		{
+			name: "anonymous_session_without_a_seat_is_forgotten_at_the_next_cleanup",
+			steps: []trafficStep{
+				pick(0, "U1", queuedRequest{id: "U1", tokens: tokenRange(1, 16)}), sent(0, "U1"), ended(1, "U1"),
+				{at: 2, removePod: "p1"},
+				pick(61, ""),
+			},
 		},
 		{
 			name:          "cleanup_waits_for_its_interval",
@@ -129,8 +179,13 @@ func TestCleanup(t *testing.T) {
 			for id := range g.runningRequests {
 				running = append(running, id)
 			}
+			var abandoned []string
+			for id := range g.abandonedRequests {
+				abandoned = append(abandoned, id)
+			}
 			sort.Strings(threads)
 			sort.Strings(running)
+			require.Equal(t, tt.wantAbandoned, abandoned, "abandoned requests")
 			require.Equal(t, tt.wantThreads, threads, "threads")
 			require.Equal(t, tt.wantRunning, running, "running requests")
 			if s := g.sessions["A"]; s != nil {

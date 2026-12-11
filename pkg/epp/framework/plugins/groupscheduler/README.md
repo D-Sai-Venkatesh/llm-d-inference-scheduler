@@ -45,9 +45,10 @@ seat back only when a waiting session needs the room.
   completed its `quantum` of requests since it was seated, the longest seated, which leaves as a
   whole. A session that loses its last seat, this way or because its pod is removed, joins the
   admission queue at that moment. Its blocks stay in the pod's cache.
-- **Cleanup.** A request counted as running for `runningRequestTimeoutSeconds` is taken as lost and
-  stops counting. A session or thread with no seat, nothing waiting and nothing running is
-  forgotten `forgetAfterSeconds` after its last activity.
+- **Cleanup.** A request is taken as lost and stops counting when it is dispatched but not sent to a
+  pod within `idleSeconds`, or counts as running for `runningRequestTimeoutSeconds`. A session or
+  thread with no seat, nothing waiting and nothing running is forgotten `forgetAfterSeconds` after
+  its last activity; a session without an agent id, at the next cleanup.
 - **Disaggregated prefill and decode.** With the coordinator's `conditional-decode` step, a turn's
   first call is a probe: a decode call the P/D decider may refuse with a 412 when the seat caches
   too little of the prompt. The turn waits once, at its probe, which takes GPU space on the seat
@@ -70,9 +71,17 @@ and hashes them into blocks once.
 ## Requirements
 
 - **Flow control** with this plugin as the fairness policy, the ordering policy and the saturation
-  detector, and a request time-to-live of `0s`: with the default of 60 s, a request that waits
-  longer for a seat fails. As the saturation detector, the EPP also adds it as a filter to every
-  scheduling profile, so listing it in a profile is optional.
+  detector of the band, and a request time-to-live of `0s`: with the default of 60 s, a request that
+  waits longer for a seat fails. A missing role is not reported by the configuration; the plugin
+  logs once when a request reaches a pod without its decision. As the saturation detector, the EPP
+  also adds it as a filter to every scheduling profile, so listing it in a profile is optional.
+- **Room in the band's queues**: requests waiting for a seat count against
+  `flowControl.defaultPriorityBand.maxRequests` and `maxBytes` (5000 requests and 1 GB by default);
+  raise them to the most requests that may wait at once.
+- **One flow-control queue per session**, as the `agent-identity` plugin keys them. A fairness-id
+  header without `requestHandler.composeFairnessIDs`, or the `agent-lineage` plugin, puts several
+  sessions in one queue; requests of seated threads still go first in it, but a session waiting for
+  a seat at the head of a shared queue delays the others behind it.
 - **The `agent-identity` plugin.** Configuration loading fails without it.
 - **Prompt token ids on every request, before flow control.** The EPP tokenizes after flow control,
   so the plugin reads the ids the request carries: `kv_transfer_params.prompt_token_ids` on chat
@@ -155,14 +164,15 @@ Metrics carry the `plugin` label, the plugin's instance name; the per-pod gauges
 | `llm_d_epp_group_scheduler_admitted_sessions` | Gauge | | Sessions holding at least one seat. |
 | `llm_d_epp_group_scheduler_waiting_sessions` | Gauge | | Sessions with a request waiting for a seat. |
 | `llm_d_epp_group_scheduler_admissions_total` | Counter | | Sessions seated from the admission queue. |
-| `llm_d_epp_group_scheduler_seats_given_up_total` | Counter | `victim`, `trigger` | Seats given up: `victim` is `idle_thread` or `quantum_done`; `trigger` is `new_thread`, `waiting_session` or `over_budget`. |
+| `llm_d_epp_group_scheduler_seats_given_up_total` | Counter | `victim`, `trigger` | Seat give-ups: `victim` is `idle_thread` or `quantum_done` (a session leaving as a whole counts once); `trigger` is `new_thread`, `waiting_session` or `over_budget`. |
 | `llm_d_epp_group_scheduler_untracked_requests_total` | Counter | | Requests that carry no prompt token ids. |
-| `llm_d_epp_group_scheduler_reaped_requests_total` | Counter | | Requests taken as lost. It stays at zero unless an end goes unseen. |
+| `llm_d_epp_group_scheduler_reaped_requests_total` | Counter | | Requests taken as lost: dispatched but not sent to a pod within `idleSeconds`, or without an end for `runningRequestTimeoutSeconds`. It stays at zero unless a request is lost. |
 | `llm_d_epp_group_scheduler_off_seat_requests_total` | Counter | | Requests sent to a pod other than their seat, which signals a configuration where another plugin chooses the pod. |
 | `llm_d_epp_group_scheduler_expired_holds_total` | Counter | | Turns whose probe was refused and whose held GPU space was given back after `idleSeconds` with no call in flight: their decode never came. |
 
 Flow control reports how long requests wait in its queue. The plugin logs once when a request
-carries no prompt token ids, and once when a prefill call arrives while its turn holds no space.
+carries no prompt token ids, once when a prefill call arrives while its turn holds no space, and
+once when a request reaches a pod without its dispatch decision.
 
 ## Limitations
 
@@ -170,6 +180,11 @@ carries no prompt token ids, and once when a prefill call arrives while its turn
   images, `echo` or `return_prompt_text`, since vLLM renders those itself. Such requests, and any
   without ids, pass through: the group neither admits them nor counts them in a pod's spaces.
 - **One EPP replica.** The state is held in memory.
+- **A finished session keeps its seats for `idleSeconds`.** Nothing tells the plugin that an agent
+  is done, so its seats go only once its threads have been idle that long (or it completed its
+  quantum); until then, sessions waiting for that room wait.
+- **Growth is the last response's length.** A thread's next prompt also carries the next user or
+  tool message, which is not known ahead, so seated prompts can briefly exceed the seat budget.
 - **Disaggregated prefill and decode needs conditional decode.** Without it, a turn's decode call
   waits like a first call and may miss the prefill pod's KV lease. Prefill pods are not budgeted:
   their model servers queue the prefills they get. With the llm-d-router sidecar instead of the

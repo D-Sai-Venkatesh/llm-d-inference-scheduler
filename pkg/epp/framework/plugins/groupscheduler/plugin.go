@@ -60,16 +60,24 @@ type GroupScheduler struct {
 	// runningRequests is keyed by request id.
 	runningRequests map[string]*runningRequest
 	// heldTurns is keyed by turn key.
-	heldTurns     map[string]*heldTurn
-	numDispatches uint64
-	numSeatings   uint64
-	lastCleanupAt time.Time
+	heldTurns map[string]*heldTurn
+	// notSentRequests holds the ids of the running requests that have not
+	// reached PreRequest yet.
+	notSentRequests map[string]struct{}
+	// abandonedRequests holds the ids of the tracked requests that were
+	// abandoned, with when: flow control can leave a cancelled request at its
+	// queue head for a while, and Pick must not dispatch it.
+	abandonedRequests map[string]time.Time
+	numDispatches     uint64
+	numSeatings       uint64
+	lastCleanupAt     time.Time
 	// now is the clock, settable in tests.
 	now     func() time.Time
 	metrics *metrics
 
 	warnRequestWithoutTokens   sync.Once
 	warnPrefillWithoutHeldTurn sync.Once
+	warnDispatchedWithoutPick  sync.Once
 }
 
 // Factory builds a GroupScheduler from its parameters, and registers its
@@ -85,13 +93,15 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		return nil, fmt.Errorf("invalid parameters of the '%s' plugin: %w", PluginType, err)
 	}
 	g := &GroupScheduler{
-		typedName:       fwkplugin.TypedName{Type: PluginType, Name: name},
-		cfg:             cfg,
-		pods:            map[fwkdl.ID]*pod{},
-		sessions:        map[string]*session{},
-		runningRequests: map[string]*runningRequest{},
-		heldTurns:       map[string]*heldTurn{},
-		now:             time.Now,
+		typedName:         fwkplugin.TypedName{Type: PluginType, Name: name},
+		cfg:               cfg,
+		pods:              map[fwkdl.ID]*pod{},
+		sessions:          map[string]*session{},
+		runningRequests:   map[string]*runningRequest{},
+		heldTurns:         map[string]*heldTurn{},
+		notSentRequests:   map[string]struct{}{},
+		abandonedRequests: map[string]time.Time{},
+		now:               time.Now,
 	}
 	instance := name
 	if instance == "" {

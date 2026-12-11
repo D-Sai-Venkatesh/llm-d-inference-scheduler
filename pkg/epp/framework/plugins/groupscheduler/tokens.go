@@ -46,6 +46,8 @@ type trackedCall struct {
 	// ofHeldTurn is set on a call that arrived while its turn held GPU space: it
 	// goes at once, and its blocks are those of the turn's probe.
 	ofHeldTurn bool
+	// seatedOnArrival is set when the call's thread had a seat when it arrived.
+	seatedOnArrival bool
 }
 
 // promptBlocks is a request's prompts as blocks of blockSizeTokens tokens,
@@ -101,16 +103,19 @@ func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.In
 		Body:        &fwkrequest.InferenceRequestBody{TokenizedRequest: tokens},
 	}
 	call.blocks.prompts, call.blocks.promptTokens = prefixhash.GetBlockHashesWithPromptTokens(ctx, tokenized, g.cfg.BlockSizeTokens, math.MaxInt)
-	request.PutAttribute(trackedCallKey, call)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.countArrival(request)
+	_, t := g.findOrCreateThread(request)
+	g.countArrival(t)
+	call.seatedOnArrival = t != nil && t.seat != nil
+	request.PutAttribute(trackedCallKey, call)
 	return nil
 }
 
 // joinHeldTurn tracks a prefill or decode call that arrives while its turn
 // holds GPU space, with the blocks of the turn's probe, and reports whether it
-// did.
+// did. Only a call of the probe's thread joins: another request that reuses the
+// turn key is a turn of its own.
 func (g *GroupScheduler) joinHeldTurn(request *fwksched.InferenceRequest, call trackedCall) bool {
 	if (call.kind != prefillCall && call.kind != decodeCall) || call.turnKey == "" {
 		return false
@@ -121,18 +126,22 @@ func (g *GroupScheduler) joinHeldTurn(request *fwksched.InferenceRequest, call t
 	if h == nil {
 		return false
 	}
+	_, t := g.findOrCreateThread(request)
+	if t != h.space.thread {
+		return false
+	}
 	h.numCallsInFlight++
 	h.lastActivityAt = g.now()
-	call.blocks.prompts, call.ofHeldTurn = h.space.prompts, true
+	call.blocks.prompts, call.ofHeldTurn, call.seatedOnArrival = h.space.prompts, true, t.seat != nil
 	request.PutAttribute(trackedCallKey, call)
-	g.countArrival(request)
+	g.countArrival(t)
 	return true
 }
 
-// countArrival counts a tracked request as waiting on its thread. The caller
-// holds g.mu.
-func (g *GroupScheduler) countArrival(request *fwksched.InferenceRequest) {
-	if _, t := g.findOrCreateThread(request); t != nil {
+// countArrival counts a tracked request as waiting on its thread t, when there
+// is one. The caller holds g.mu.
+func (g *GroupScheduler) countArrival(t *thread) {
+	if t != nil {
 		t.numWaitingRequests++
 		t.lastActivityAt = g.now()
 	}

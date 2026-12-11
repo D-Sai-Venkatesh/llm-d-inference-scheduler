@@ -103,8 +103,10 @@ func (g *GroupScheduler) releaseExpiredHolds(now time.Time) {
 
 // Less orders the requests in one session's flow-control queue: a call of a
 // turn that holds GPU space goes first, since its prefilled KV waits under a
-// lease; otherwise the request that arrived first goes first. Without
-// disaggregation it orders as first come, first served.
+// lease; then the requests of threads that had a seat when they arrived, so
+// that a new thread waiting for a seat does not hold its session's other
+// threads back; otherwise the request that arrived first goes first. The order
+// of two requests is fixed when they arrive, as the queue requires.
 func (g *GroupScheduler) Less(a, b flowcontrol.QueueItemAccessor) bool {
 	switch {
 	case a == nil:
@@ -112,19 +114,23 @@ func (g *GroupScheduler) Less(a, b flowcontrol.QueueItemAccessor) bool {
 	case b == nil:
 		return true
 	}
-	if heldA, heldB := isCallOfHeldTurn(a), isCallOfHeldTurn(b); heldA != heldB {
-		return heldA
+	callA, callB := queuedCallOf(a), queuedCallOf(b)
+	if callA.ofHeldTurn != callB.ofHeldTurn {
+		return callA.ofHeldTurn
+	}
+	if callA.seatedOnArrival != callB.seatedOnArrival {
+		return callA.seatedOnArrival
 	}
 	return a.EnqueueTime().Before(b.EnqueueTime())
 }
 
-// isCallOfHeldTurn reports whether the queued request arrived while its turn
-// held GPU space.
-func isCallOfHeldTurn(item flowcontrol.QueueItemAccessor) bool {
+// queuedCallOf returns what RequestHeader learned about the queued request,
+// or nothing for a request the group does not track.
+func queuedCallOf(item flowcontrol.QueueItemAccessor) trackedCall {
 	original := item.OriginalRequest()
 	if original == nil || original.InferenceRequest() == nil {
-		return false
+		return trackedCall{}
 	}
 	call, _ := fwksched.ReadRequestAttribute[trackedCall](original.InferenceRequest(), trackedCallKey)
-	return call.ofHeldTurn
+	return call
 }

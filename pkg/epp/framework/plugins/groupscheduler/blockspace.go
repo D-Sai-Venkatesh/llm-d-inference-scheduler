@@ -78,14 +78,26 @@ func (s *blockSpace) numBlocksUsed() int {
 }
 
 // numBlocksNotUsed returns how many blocks of the prompts the space does not
-// count yet.
+// count yet, each block once. A prompt's blocks are distinct, since each
+// hashes its whole prefix, so only several prompts can share one.
 func (s *blockSpace) numBlocksNotUsed(prompts [][]prefixhash.BlockHash) int {
 	n := 0
+	var counted map[prefixhash.BlockHash]struct{}
+	if len(prompts) > 1 {
+		counted = map[prefixhash.BlockHash]struct{}{}
+	}
 	for _, blocks := range prompts {
 		for _, h := range blocks {
-			if s.numPromptsUsingBlock[h] == 0 {
-				n++
+			if s.numPromptsUsingBlock[h] != 0 {
+				continue
 			}
+			if counted != nil {
+				if _, dup := counted[h]; dup {
+					continue
+				}
+				counted[h] = struct{}{}
+			}
+			n++
 		}
 	}
 	return n

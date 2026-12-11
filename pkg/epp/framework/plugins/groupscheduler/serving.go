@@ -17,6 +17,8 @@ limitations under the License.
 package groupscheduler
 
 import (
+	"time"
+
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
 
@@ -88,6 +90,9 @@ func (g *GroupScheduler) fitsOnGPU(p *pod, prompts [][]prefixhash.BlockHash) boo
 // prefill pod, and its turn holds the space its decode will use. The caller
 // holds g.mu.
 func (g *GroupScheduler) startRunning(h *queueHead) {
+	if g.runningRequests[h.requestID] != nil {
+		g.endRunning(h.requestID)
+	}
 	now := g.now()
 	h.session.numRunningRequests++
 	if h.thread.numWaitingRequests > 0 {
@@ -97,6 +102,7 @@ func (g *GroupScheduler) startRunning(h *queueHead) {
 	h.thread.lastActivityAt = now
 	r := &runningRequest{session: h.session, thread: h.thread, kind: h.kind, turnKey: h.turnKey, prompts: h.blocks.prompts, dispatchedAt: now}
 	g.runningRequests[h.requestID] = r
+	g.notSentRequests[h.requestID] = struct{}{}
 	if h.kind == prefillCall {
 		return
 	}
@@ -132,6 +138,7 @@ func (g *GroupScheduler) stopRunning(requestID string) *runningRequest {
 	}
 	now := g.now()
 	delete(g.runningRequests, requestID)
+	delete(g.notSentRequests, requestID)
 	r.session.numRunningRequests--
 	r.thread.numRunningRequests--
 	r.thread.lastActivityAt = now
@@ -140,6 +147,19 @@ func (g *GroupScheduler) stopRunning(requestID string) *runningRequest {
 		h.lastActivityAt = now
 	}
 	return r
+}
+
+// stopCountingUnsent stops counting each running request that has not reached
+// PreRequest for the idle time: flow control dropped it, or dispatched another
+// request of its queue in its place, and no hook will end it. The caller holds
+// g.mu.
+func (g *GroupScheduler) stopCountingUnsent(now time.Time) {
+	for id := range g.notSentRequests {
+		if r := g.runningRequests[id]; r != nil && now.Sub(r.dispatchedAt).Seconds() >= g.cfg.IdleSeconds {
+			g.endRunning(id)
+			g.metrics.reapedRequests.Inc()
+		}
+	}
 }
 
 // runOn moves the request's GPU space and count to pod p, or releases them

@@ -110,6 +110,17 @@ func TestMetrics(t *testing.T) {
 			wantCounters: map[string]float64{},
 		},
 		{
+			name: "waiting_sessions_is_reported_when_a_held_turn_call_goes",
+			steps: []trafficStep{
+				pick(0, "A1", queuedRequest{id: "A1", agent: "A", thread: "A", tokens: tokenRange(1, 16), call: probeCall, turn: "T"}),
+				{at: 0, sent: "A1", sentTo: "p1"}, {at: 0, abandoned: "A1"},
+				pick(1, "A2", queued("W1", "W", tokenRange(501, 900), 1),
+					queuedRequest{id: "A2", agent: "A", thread: "A", arrived: 1, turn: "T", call: decodeCall}),
+			},
+			wantCounters: map[string]float64{"admissions": 1},
+			wantGauges:   map[string]float64{"waiting_sessions": 1},
+		},
+		{
 			name: "gauges_report_the_pods_and_the_sessions",
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", tokenRange(1, 16), 0)), {at: 1, ended: "A1"},

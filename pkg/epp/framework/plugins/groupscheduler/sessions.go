@@ -20,6 +20,8 @@ import (
 	"context"
 	"time"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -45,6 +47,9 @@ type session struct {
 	// lostLastSeatAt is when the session last lost its last seat, the moment it
 	// joined the admission queue again; zero if it never did.
 	lostLastSeatAt time.Time
+	// anonymous is set on a session of a request without an agent id, keyed by
+	// its x-request-id: it has no later turns to remember it for.
+	anonymous bool
 }
 
 // isAdmitted reports whether the session holds a seat. It is admitted when its
@@ -120,7 +125,8 @@ func (g *GroupScheduler) Consumes() fwkplugin.DataDependencies {
 func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) (*session, *thread) {
 	agentID, _ := fwksched.ReadRequestAttribute[string](request, agentidentity.AgentIdentityKey)
 	threadID, _ := fwksched.ReadRequestAttribute[string](request, agentidentity.ThreadIDKey)
-	if agentID == "" {
+	anonymous := agentID == ""
+	if anonymous {
 		agentID = request.Headers[reqcommon.RequestIDHeaderKey]
 		threadID = agentID
 	}
@@ -129,7 +135,7 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 	}
 	s := g.sessions[agentID]
 	if s == nil {
-		s = &session{threads: map[string]*thread{}}
+		s = &session{threads: map[string]*thread{}, anonymous: anonymous}
 		g.sessions[agentID] = s
 	}
 	t := s.threads[threadID]
@@ -143,8 +149,11 @@ func (g *GroupScheduler) findOrCreateThread(request *fwksched.InferenceRequest) 
 // PreRequest adds a request's prompt blocks to the cache of the pod it is sent
 // to, which now holds them, and moves the request's GPU space there when the
 // pod is not the one it counts on. A request the group does not track is
-// skipped, and a prefill call takes no GPU space to move.
-func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
+// skipped, and a prefill call takes no GPU space to move. A tracked request
+// that Pick did not dispatch starts running here: flow control dispatched it
+// in place of the head Pick chose, which a call that sorts first can do when it
+// arrives in between, or the plugin is not the band's fairness policy.
+func (g *GroupScheduler) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	target := result.PrimaryEndpoint()
 	if request == nil || target == nil || target.GetMetadata() == nil {
 		return nil
@@ -162,9 +171,20 @@ func (g *GroupScheduler) PreRequest(_ context.Context, request *fwksched.Inferen
 	}
 	r := g.runningRequests[request.RequestID]
 	if r == nil {
-		return nil
+		h := g.headOf(request, nil, g.now())
+		if !h.tracked {
+			return nil
+		}
+		g.warnDispatchedWithoutPick.Do(func() {
+			log.FromContext(ctx).Info("A request was dispatched without the group scheduler choosing it, so it counts " +
+				"from now on. A call that arrives while flow control dispatches can cause this rarely; on every " +
+				"request it means the plugin is not the fairness policy of the request's priority band")
+		})
+		g.startRunning(h)
+		r = g.runningRequests[request.RequestID]
 	}
 	r.podChosen = true
+	delete(g.notSentRequests, request.RequestID)
 	if r.kind == prefillCall {
 		return nil
 	}
@@ -196,7 +216,9 @@ func (g *GroupScheduler) ResponseBody(_ context.Context, request *fwksched.Infer
 // that never left the queue. A probe refused once its pod was chosen, as the
 // P/D decider refuses it, keeps its GPU space for its turn's decode. A prefill
 // or decode call of a turn that holds GPU space ends the turn when abandoned,
-// since the coordinator then fails it.
+// since the coordinator then fails it. The request is remembered as
+// abandoned, so that Pick does not dispatch it while flow control still holds
+// it at its queue head, and a second call changes nothing.
 func (g *GroupScheduler) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	if request == nil {
 		return
@@ -207,6 +229,10 @@ func (g *GroupScheduler) RequestAbandoned(_ context.Context, request *fwksched.I
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if _, done := g.abandonedRequests[request.RequestID]; done {
+		return
+	}
+	g.abandonedRequests[request.RequestID] = g.now()
 	if r := g.runningRequests[request.RequestID]; r != nil {
 		if r.kind == probeCall && r.podChosen && r.turnKey != "" {
 			g.holdSpace(g.stopRunning(request.RequestID))

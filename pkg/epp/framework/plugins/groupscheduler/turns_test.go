@@ -98,9 +98,23 @@ func TestTurns(t *testing.T) {
 		{
 			name: "hold_does_not_expire_while_a_call_of_its_turn_runs",
 			steps: with(
-				pick(1, "A-prefill", prefillA), pick(30, "", probeB),
+				pick(1, "A-prefill", prefillA), trafficStep{at: 1, sent: "A-prefill", sentTo: "prefill1"}, pick(30, "", probeB),
 				trafficStep{at: 31, ended: "A-prefill"}, pick(50, "", probeB), pick(51, "B-probe", probeB),
 			),
+		},
+		{
+			name: "held_decode_dispatched_without_pick_takes_over_at_its_pre_request",
+			steps: with(
+				trafficStep{at: 2, arrives: &decodeA}, trafficStep{at: 2, sent: "A-decode", sentTo: "p1"},
+				trafficStep{at: 3, ended: "A-decode"}, pick(3, "B-probe", probeB),
+			),
+			check: func(t *testing.T, g *GroupScheduler) { require.Empty(t, g.heldTurns) },
+		},
+		{
+			name: "call_of_another_thread_does_not_join_a_held_turn",
+			steps: with(pick(1, "", queuedRequest{id: "B-decode", agent: "B", thread: "B", tokens: b,
+				arrived: 1, turn: "A-turn", call: decodeCall})),
+			check: func(t *testing.T, g *GroupScheduler) { require.NotNil(t, g.heldTurns["A-turn"]) },
 		},
 		{
 			name:  "abandoned_prefill_ends_its_turn",
@@ -171,24 +185,52 @@ func TestQueueOrder(t *testing.T) {
 	tests := []struct {
 		name                   string
 		heldA, heldB           bool
+		seatedA, seatedB       bool
 		wantAFirst, wantBFirst bool
 	}{
 		{name: "call_of_a_held_turn_goes_first", heldA: true, wantAFirst: true},
 		{name: "otherwise_first_come_first_served", wantBFirst: true},
 		{name: "calls_of_held_turns_go_first_come_first_served", heldA: true, heldB: true, wantBFirst: true},
+		{name: "request_of_a_thread_seated_on_arrival_goes_before_a_new_threads", seatedA: true, wantAFirst: true},
+		{name: "call_of_a_held_turn_goes_before_a_seated_threads_request", heldA: true, seatedB: true, wantAFirst: true},
 	}
 	start := time.Unix(1_000_000, 0)
-	item := func(held bool, enqueued time.Time) *mocks.MockQueueItemAccessor {
+	item := func(held, seated bool, enqueued time.Time) *mocks.MockQueueItemAccessor {
 		r := &fwksched.InferenceRequest{}
-		r.PutAttribute(trackedCallKey, trackedCall{ofHeldTurn: held})
+		r.PutAttribute(trackedCallKey, trackedCall{ofHeldTurn: held, seatedOnArrival: seated})
 		return &mocks.MockQueueItemAccessor{EnqueueTimeV: enqueued, OriginalRequestV: &mocks.MockFlowControlRequest{InferenceRequestV: r}}
 	}
 	g := newTestScheduler(t, "")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a, b := item(tt.heldA, start.Add(time.Second)), item(tt.heldB, start)
+			a, b := item(tt.heldA, tt.seatedA, start.Add(time.Second)), item(tt.heldB, tt.seatedB, start)
 			require.Equal(t, tt.wantAFirst, g.Less(a, b))
 			require.Equal(t, tt.wantBFirst, g.Less(b, a))
+		})
+	}
+}
+
+// TestSeatedOnArrival checks what RequestHeader records about a request's
+// thread: whether it had a seat when the request arrived.
+func TestSeatedOnArrival(t *testing.T) {
+	tests := []struct {
+		name   string
+		thread string
+		want   bool
+	}{
+		{name: "request_of_a_seated_thread", thread: "A", want: true},
+		{name: "request_of_a_new_thread", thread: "A-sub", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400}`)
+			ep := newTestEndpoint("p1", bylabel.RoleDecode, nil)
+			require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+			_, seated := g.findOrCreateThread(newTestRequest(t, g, "A1", "A", "A", tokenRange(1, 16)))
+			seated.seat = g.pods[ep.GetMetadata().ID]
+			call, ok := fwksched.ReadRequestAttribute[trackedCall](newTestRequest(t, g, "r", "A", tt.thread, tokenRange(1, 16)), trackedCallKey)
+			require.True(t, ok)
+			require.Equal(t, tt.want, call.seatedOnArrival)
 		})
 	}
 }

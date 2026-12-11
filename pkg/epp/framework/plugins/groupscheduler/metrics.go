@@ -72,11 +72,11 @@ func newMetrics(g *GroupScheduler, instance string) *metrics {
 		seatsGivenUp: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem:   metricsutil.LLMDRouterEndpointPickerSubsystem,
 			Name:        metricNamePrefix + "seats_given_up_total",
-			Help:        metricsutil.HelpMsgWithStability("Seats given up, by what gave the seat up and why room was needed.", metricHelpStability),
+			Help:        metricsutil.HelpMsgWithStability("Seat give-ups, by what gave up and why room was needed; a session leaving as a whole counts once.", metricHelpStability),
 			ConstLabels: labels,
 		}, []string{metricVictimLabel, metricTriggerLabel}),
 		untrackedRequests: counter("untracked_requests_total", "Requests that carry no prompt token ids, which the group neither admits nor counts."),
-		reapedRequests:    counter("reaped_requests_total", "Requests counted as running for the running request timeout, whose end was not seen."),
+		reapedRequests:    counter("reaped_requests_total", "Requests taken as lost: dispatched but not sent to a pod for the idle time, or counted as running for the running request timeout without an end."),
 		offSeatRequests:   counter("off_seat_requests_total", "Requests sent to a pod other than their thread's seat."),
 		expiredHolds: counter("expired_holds_total",
 			"GPU space held for a turn whose probe the P/D decider refused, given back because no call of the turn came for the idle time."),

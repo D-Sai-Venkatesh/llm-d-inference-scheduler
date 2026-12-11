@@ -40,6 +40,7 @@ type seatStep struct {
 	untracked  bool
 	runsOn     string
 	prefill    bool
+	heldOn     string
 	candidates []string
 	want       []string
 }
@@ -97,6 +98,10 @@ func TestFilterSeats(t *testing.T) {
 			steps: []seatStep{seat("A", "A", "p1"), {agent: "A", thread: "A", prefill: true, candidates: both, want: both}},
 		},
 		{
+			name:  "decode_of_a_held_turn_goes_to_the_pod_holding_its_space",
+			steps: []seatStep{seat("A", "A", "p1"), {agent: "A", thread: "A", heldOn: "p2", candidates: both, want: []string{"p2"}}},
+		},
+		{
 			name:  "unknown_decode_pod_is_not_passed",
 			steps: []seatStep{seat("A", "A", "p1"), filter("A", "A", []string{"unknown", "p1"}, "p1")},
 		},
@@ -140,7 +145,11 @@ func TestFilterSeats(t *testing.T) {
 					request := newTestRequest(t, g, "r", s.agent, s.thread, tokens)
 					switch {
 					case s.prefill:
+						request.PutAttribute(trackedCallKey, trackedCall{kind: prefillCall})
 						g.runningRequests["r"] = &runningRequest{kind: prefillCall}
+					case s.heldOn != "":
+						request.PutAttribute(trackedCallKey, trackedCall{turnKey: "T", ofHeldTurn: true})
+						g.heldTurns["T"] = &heldTurn{space: &runningRequest{pod: g.pods[pods[s.heldOn].GetMetadata().ID]}}
 					case s.runsOn != "":
 						g.runningRequests["r"] = &runningRequest{pod: g.pods[pods[s.runsOn].GetMetadata().ID]}
 					}
@@ -149,6 +158,7 @@ func TestFilterSeats(t *testing.T) {
 						got = append(got, ep.GetMetadata().ID.Name)
 					}
 					delete(g.runningRequests, "r")
+					delete(g.heldTurns, "T")
 					require.Equal(t, s.want, got, "step %d", i)
 				}
 			}
@@ -298,6 +308,10 @@ func TestBlockSpace(t *testing.T) {
 		name string
 		ops  []seatOp
 		want map[prefixhash.BlockHash]int
+		// notUsed are a request's prompts, of which wantNotUsed blocks the
+		// space does not count.
+		notUsed     [][]prefixhash.BlockHash
+		wantNotUsed int
 	}{
 		{
 			name: "shared_prefix_counts_once",
@@ -323,6 +337,13 @@ func TestBlockSpace(t *testing.T) {
 			want: map[prefixhash.BlockHash]int{1: 1, 5: 1, 6: 1, 7: 1, 8: 1},
 		},
 		{
+			name:        "block_shared_by_two_prompts_of_a_request_is_not_used_once",
+			ops:         []seatOp{{thread: 0, prompts: [][]prefixhash.BlockHash{{1, 2}}}},
+			want:        map[prefixhash.BlockHash]int{1: 1, 2: 1},
+			notUsed:     [][]prefixhash.BlockHash{{1, 3, 4}, {1, 3, 5}},
+			wantNotUsed: 3,
+		},
+		{
 			name: "release_keeps_blocks_another_thread_uses",
 			ops:  []seatOp{{thread: 0, prompts: [][]prefixhash.BlockHash{{1, 2, 3}}}, {thread: 1, prompts: [][]prefixhash.BlockHash{{1, 2, 4}}}, {thread: 0, release: true}},
 			want: map[prefixhash.BlockHash]int{1: 1, 2: 1, 4: 1},
@@ -342,6 +363,9 @@ func TestBlockSpace(t *testing.T) {
 				threads[op.thread] = op.prompts
 			}
 			require.Equal(t, tt.want, space.numPromptsUsingBlock)
+			if tt.notUsed != nil {
+				require.Equal(t, tt.wantNotUsed, space.numBlocksNotUsed(tt.notUsed))
+			}
 		})
 	}
 }

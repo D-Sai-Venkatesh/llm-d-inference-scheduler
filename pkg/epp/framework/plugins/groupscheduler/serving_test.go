@@ -147,6 +147,11 @@ func TestServing(t *testing.T) {
 			},
 		},
 		{
+			name:              "request_started_twice_counts_once",
+			steps:             []servingStep{pick("A1", a1), pick("A1", a1), ended("A1")},
+			wantRunningBlocks: map[string]int{"p1": 0},
+		},
+		{
 			name: "request_sent_to_another_pod_moves_its_gpu_space",
 			pods: 2,
 			steps: []servingStep{

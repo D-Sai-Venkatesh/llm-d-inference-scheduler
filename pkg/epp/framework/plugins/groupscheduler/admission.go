@@ -63,6 +63,7 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 	defer g.mu.Unlock()
 	now := g.now()
 	g.cleanUpIfDue(ctx, now)
+	g.stopCountingUnsent(now)
 	g.releaseExpiredHolds(now)
 	gaveUpSeat := g.giveUpSeatOnOverBudgetPod(now)
 	var ofHeldTurn, untracked, waiting *queueHead
@@ -92,6 +93,7 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 		}
 		return true
 	})
+	g.metrics.waitingSessions.Set(float64(numWaitingSessions))
 	if ofHeldTurn != nil {
 		g.startRunning(ofHeldTurn)
 		return ofHeldTurn.queue, nil
@@ -178,21 +180,31 @@ func (h *queueHead) joinedAdmissionQueueAt() time.Time {
 	return h.enqueued
 }
 
-// queueHeadOf returns the queue's head request, or nil when the queue is
-// empty. The caller holds g.mu.
+// queueHeadOf returns the queue's head request, or nil when the queue is empty
+// or its head was abandoned: flow control removes a cancelled request from its
+// queue only at its next sweep. The caller holds g.mu.
 func (g *GroupScheduler) queueHeadOf(queue flowcontrol.FlowQueueAccessor) *queueHead {
 	if queue == nil {
 		return nil
 	}
 	item := queue.Peek()
-	if item == nil {
+	if item == nil || item.OriginalRequest() == nil {
 		return nil
 	}
 	request := item.OriginalRequest().InferenceRequest()
 	if request == nil {
 		return nil
 	}
-	head := &queueHead{queue: queue, requestID: request.RequestID, enqueued: item.EnqueueTime()}
+	if _, abandoned := g.abandonedRequests[request.RequestID]; abandoned {
+		return nil
+	}
+	return g.headOf(request, queue, item.EnqueueTime())
+}
+
+// headOf returns the request as the head of queue, enqueued at enqueued,
+// tracked when the group tracks it. The caller holds g.mu.
+func (g *GroupScheduler) headOf(request *fwksched.InferenceRequest, queue flowcontrol.FlowQueueAccessor, enqueued time.Time) *queueHead {
+	head := &queueHead{queue: queue, requestID: request.RequestID, enqueued: enqueued}
 	call, ok := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey)
 	if !ok {
 		return head

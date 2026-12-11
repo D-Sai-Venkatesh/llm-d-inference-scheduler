@@ -101,6 +101,17 @@ func TestRotation(t *testing.T) {
 			wantSeatedBlocks: 90,
 		},
 		{
+			name: "abandoning_a_request_twice_counts_once",
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),
+				{at: 2, arrives: &queuedRequest{id: "A2", agent: "A", thread: "A", tokens: big, arrived: 2}},
+				{at: 3, arrives: &queuedRequest{id: "A3", agent: "A", thread: "A", tokens: big, arrived: 3}},
+				{at: 4, abandoned: "A3"}, {at: 5, abandoned: "A3"},
+				pick(30, "", queued("W1", "W", waiter, 30)),
+			},
+			wantSeatedBlocks: 90,
+		},
+		{
 			name: "abandoned_waiting_request_leaves_the_thread_idle",
 			steps: []trafficStep{
 				pick(0, "A1", queued("A1", "A", big, 0)), ended(1, "A1"),

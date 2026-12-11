@@ -36,12 +36,13 @@ func (g *GroupScheduler) Filter(ctx context.Context, request *fwksched.Inference
 	if request == nil {
 		return endpoints
 	}
-	if _, tracked := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey); !tracked {
+	call, tracked := fwksched.ReadRequestAttribute[trackedCall](request, trackedCallKey)
+	if !tracked {
 		return endpoints
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	target := g.podOf(request)
+	target := g.podOf(request, call)
 	if target == nil {
 		return endpoints
 	}
@@ -69,17 +70,18 @@ func (g *GroupScheduler) Filter(ctx context.Context, request *fwksched.Inference
 	return out
 }
 
-// podOf returns the pod the request's GPU space counts on, its thread's seat
-// before it is dispatched, or nil for a prefill call or a request without
-// either. The caller holds g.mu.
-func (g *GroupScheduler) podOf(request *fwksched.InferenceRequest) *pod {
-	if r := g.runningRequests[request.RequestID]; r != nil {
-		if r.kind == prefillCall {
-			return nil
-		}
-		if r.pod != nil {
-			return r.pod
-		}
+// podOf returns the pod the request's GPU space counts on: the pod of its
+// running record, else the pod its turn holds space on, else its thread's
+// seat; nil for a prefill call or a request without any. The caller holds g.mu.
+func (g *GroupScheduler) podOf(request *fwksched.InferenceRequest, call trackedCall) *pod {
+	if call.kind == prefillCall {
+		return nil
+	}
+	if r := g.runningRequests[request.RequestID]; r != nil && r.pod != nil {
+		return r.pod
+	}
+	if h := g.heldTurns[call.turnKey]; h != nil && call.ofHeldTurn && h.space.pod != nil {
+		return h.space.pod
 	}
 	if _, t := g.findOrCreateThread(request); t != nil {
 		return t.seat

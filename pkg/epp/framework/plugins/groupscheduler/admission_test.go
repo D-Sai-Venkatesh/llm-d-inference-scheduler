@@ -18,6 +18,7 @@ package groupscheduler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -129,6 +130,37 @@ func TestAdmission(t *testing.T) {
 				require.Equal(t, s.want, tr.pick(s.heads...), "step %d", i)
 			}
 			require.Equal(t, tt.wantSeatedBlocks, g.pods[ep.GetMetadata().ID].seatedSpace.numBlocksUsed())
+		})
+	}
+}
+
+// TestAdmissionOrder checks the order of the waiting sessions: those never
+// seated first, then each by when it joined the admission queue.
+func TestAdmissionOrder(t *testing.T) {
+	at := func(s int) time.Time { return time.Unix(1_000_000+int64(s), 0) }
+	// head is a waiting session's head request that arrived at second
+	// arrived; a session seated before (seating > 0) lost its last seat at
+	// second lost.
+	head := func(seating uint64, arrived, lost int) *queueHead {
+		s := &session{seatingNumber: seating}
+		if lost > 0 {
+			s.lostLastSeatAt = at(lost)
+		}
+		return &queueHead{session: s, enqueued: at(arrived)}
+	}
+	tests := []struct {
+		name string
+		a, b *queueHead
+		want int
+	}{
+		{name: "newcomer_goes_before_a_returner_that_joined_earlier", a: head(0, 5, 0), b: head(3, 1, 2), want: -1},
+		{name: "returner_goes_after_a_newcomer_that_joined_later", a: head(3, 1, 2), b: head(0, 5, 0), want: 1},
+		{name: "newcomers_go_in_the_order_they_joined", a: head(0, 2, 0), b: head(0, 1, 0), want: 1},
+		{name: "returners_go_in_the_order_they_lost_their_seats", a: head(1, 0, 4), b: head(2, 0, 3), want: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, beforeInAdmission(tt.a, tt.b))
 		})
 	}
 }

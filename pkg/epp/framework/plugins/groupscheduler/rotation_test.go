@@ -99,6 +99,17 @@ func TestRotation(t *testing.T) {
 		check            func(t *testing.T, g *GroupScheduler)
 	}{
 		{
+			// A returns at 4 after losing its seat to B; C is new and arrives at 5.
+			name:   "newcomer_takes_the_freed_seat_before_a_returner_that_joined_earlier",
+			params: `"quantum":1`,
+			steps: []trafficStep{
+				pick(0, "A1", queued("A1", "A", big, 0)), sent(0, "A1", "p1"), ended(1, "A1"),
+				pick(2, "B1", queued("B1", "B", tokenRange(2001, 2360), 2)), sent(2, "B1", "p1"), ended(3, "B1"),
+				pick(6, "C1", queued("A2", "A", big, 4), queued("C1", "C", tokenRange(4001, 4360), 5)),
+			},
+			wantSeatedBlocks: 90,
+		},
+		{
 			name:             "quantum_done_session_leaves_for_a_waiter_seated_in_the_same_pass",
 			steps:            append(quantumDone[:4:4], pick(4, "W1", queued("W1", "W", waiter, 4))),
 			wantSeatedBlocks: 10,

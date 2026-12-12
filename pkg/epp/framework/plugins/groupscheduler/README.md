@@ -29,8 +29,10 @@ seat back only when a waiting session needs the room or a pod outgrows its space
   share of the pod's GPU space (0.80 by default), taken by the requests running on the pod. Each
   block counts once, however many prompts include it. Without a CPU tier both spaces have the GPU's
   size.
-- **Admission.** Waiting sessions are seated in the order they joined the admission queue, each on
-  the pod where it fits, by the fewest tokens the pod's cache does not hold, then the most free
+- **Admission.** Waiting sessions are seated newcomers first (sessions never seated, so that a new
+  session's first turn does not wait for sessions that have had a stay; a request without an agent
+  id is always one), then in the order they joined the admission queue, each on the pod where it
+  fits, by the fewest tokens the pod's cache does not hold, then the most free
   space, then the pod id. An empty pod takes any session; a pod that has not reported its sizes
   takes none. A session that fits nowhere *claims* a pod, the one it is the least short of room on,
   and keeps it until it is seated there: seats are given up for it only on that pod, so it does not

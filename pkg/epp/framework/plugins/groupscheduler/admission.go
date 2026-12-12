@@ -101,9 +101,9 @@ func (g *GroupScheduler) Pick(ctx context.Context, band flowcontrol.PriorityBand
 // waiting sessions it seated, which are admitted now. They are taken in this
 // order: the new threads of admitted sessions within their quantum, oldest
 // first, since seated sessions come before waiting ones; the waiting sessions,
-// the one that joined the admission queue first first; and the new threads of
-// admitted sessions whose quantum is done, oldest first, so that a session that
-// keeps spawning threads cannot keep others out. Each is seated on the best pod
+// by beforeInAdmission; and the new threads of admitted sessions whose quantum
+// is done, oldest first, so that a session that keeps spawning threads cannot
+// keep others out. Each is seated on the best pod
 // where it fits that no thread ahead of it has claimed, and its blocks are
 // charged there at once: its request may still wait for the GPU, and the next
 // one to be seated must see the space taken. One that fits on none keeps the pod
@@ -130,7 +130,7 @@ func (g *GroupScheduler) seatSeekers(admitted, waiting []*queueHead, mayGiveUp b
 	oldestFirst := func(a, b *queueHead) int { return a.enqueued.Compare(b.enqueued) }
 	slices.SortFunc(withinQuantum, oldestFirst)
 	slices.SortFunc(quantumDone, oldestFirst)
-	slices.SortFunc(waiting, func(a, b *queueHead) int { return a.joinedAdmissionQueueAt().Compare(b.joinedAdmissionQueueAt()) })
+	slices.SortFunc(waiting, beforeInAdmission)
 	seekers := slices.Concat(withinQuantum, waiting, quantumDone)
 	seeking := map[*thread]bool{}
 	for _, h := range seekers {
@@ -218,6 +218,19 @@ func (g *GroupScheduler) claimPod(blocks promptBlocks, claimedBy map[*pod]*threa
 		}
 	}
 	return best.pod
+}
+
+// beforeInAdmission orders the waiting sessions: those never seated first, so
+// that a new session's first turn does not wait for sessions that have had a
+// stay, then each by when it joined the admission queue.
+func beforeInAdmission(a, b *queueHead) int {
+	if aNew, bNew := a.session.seatingNumber == 0, b.session.seatingNumber == 0; aNew != bNew {
+		if aNew {
+			return -1
+		}
+		return 1
+	}
+	return a.joinedAdmissionQueueAt().Compare(b.joinedAdmissionQueueAt())
 }
 
 // joinedAdmissionQueueAt is when the head's session joined the admission

@@ -31,6 +31,8 @@ type blockSpace struct {
 	// prompts include it. A block in two prompts of one request counts twice;
 	// only whether a count is zero matters for the space.
 	numPromptsUsingBlock map[prefixhash.BlockHash]int
+	// generation counts the space's changes, for the counts podChoices keeps.
+	generation uint64
 }
 
 func newBlockSpace() blockSpace {
@@ -42,6 +44,7 @@ func newBlockSpace() blockSpace {
 // share stay as they are. All counts are added before any is released, so a
 // block in both never drops to zero.
 func (s *blockSpace) replacePrompts(oldPrompts, newPrompts [][]prefixhash.BlockHash) {
+	s.generation++
 	for i, blocks := range newPrompts {
 		for _, h := range blocks[numSharedLeadingBlocks(oldPrompts, newPrompts, i):] {
 			s.numPromptsUsingBlock[h]++
@@ -56,6 +59,7 @@ func (s *blockSpace) replacePrompts(oldPrompts, newPrompts [][]prefixhash.BlockH
 
 // releasePrompts releases the blocks of prompts that leave the space.
 func (s *blockSpace) releasePrompts(prompts [][]prefixhash.BlockHash) {
+	s.generation++
 	for _, blocks := range prompts {
 		for _, h := range blocks {
 			s.removeOnePromptFromBlock(h)

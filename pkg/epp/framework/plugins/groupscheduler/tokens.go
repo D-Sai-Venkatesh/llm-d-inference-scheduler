@@ -55,6 +55,9 @@ type trackedCall struct {
 type promptBlocks struct {
 	prompts      [][]prefixhash.BlockHash
 	promptTokens []int
+	// counts keeps what podChoices counted for these prompts on each pod. Every
+	// copy of the blocks shares it.
+	counts map[*pod]podChoiceCounts
 }
 
 // Produces declares the tracked call RequestHeader puts on the request for
@@ -103,6 +106,7 @@ func (g *GroupScheduler) RequestHeader(ctx context.Context, request *fwksched.In
 		Body:        &fwkrequest.InferenceRequestBody{TokenizedRequest: tokens},
 	}
 	call.blocks.prompts, call.blocks.promptTokens = prefixhash.GetBlockHashesWithPromptTokens(ctx, tokenized, g.cfg.BlockSizeTokens, math.MaxInt)
+	call.blocks.counts = map[*pod]podChoiceCounts{}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	s, t := g.findOrCreateThread(request)
@@ -134,7 +138,7 @@ func (g *GroupScheduler) joinHeldTurn(request *fwksched.InferenceRequest, call t
 	}
 	h.numCallsInFlight++
 	h.lastActivityAt = g.now()
-	call.blocks = promptBlocks{prompts: h.space.prompts, promptTokens: h.space.promptTokens}
+	call.blocks = promptBlocks{prompts: h.space.prompts, promptTokens: h.space.promptTokens, counts: map[*pod]podChoiceCounts{}}
 	call.ofHeldTurn, call.seatedOnArrival = true, t.seat != nil
 	g.addWaiting(request, s, t, call)
 	return true

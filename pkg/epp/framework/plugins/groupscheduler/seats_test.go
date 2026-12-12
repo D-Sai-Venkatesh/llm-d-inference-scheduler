@@ -295,6 +295,90 @@ func TestPlacement(t *testing.T) {
 	}
 }
 
+// TestPodChoiceCounts checks that the counts podChoices keeps for a request
+// follow every change of a pod's cache and seated space: after the change, the
+// choices equal those counted afresh.
+func TestPodChoiceCounts(t *testing.T) {
+	tests := []struct {
+		name string
+		// seated are the tokens seated on pod p1 before the first call.
+		seated []uint32
+		// change runs between the two calls, on pod p1.
+		change func(g *GroupScheduler, p *pod, blocksOf func([]uint32) promptBlocks)
+	}{
+		{name: "unchanged_pods_give_the_same_choices", seated: tokenRange(1, 40), change: func(*GroupScheduler, *pod, func([]uint32) promptBlocks) {}},
+		{
+			name:   "cache_add_lowers_the_uncached_tokens",
+			seated: tokenRange(201, 240),
+			change: func(g *GroupScheduler, p *pod, blocksOf func([]uint32) promptBlocks) {
+				g.addToCache(p, blocksOf(tokenRange(1, 24)).prompts)
+			},
+		},
+		{
+			// The seated prompt keeps its size, so only the request's share moves.
+			name:   "seat_moved_off_the_shared_blocks_counts_them_again",
+			seated: tokenRange(1, 40),
+			change: func(_ *GroupScheduler, p *pod, blocksOf func([]uint32) promptBlocks) {
+				p.seatedSpace.replacePrompts(blocksOf(tokenRange(1, 40)).prompts, blocksOf(tokenRange(201, 240)).prompts)
+			},
+		},
+		{
+			name:   "seat_given_up_frees_the_shared_blocks",
+			seated: tokenRange(1, 40),
+			change: func(_ *GroupScheduler, p *pod, blocksOf func([]uint32) promptBlocks) {
+				p.seatedSpace.releasePrompts(blocksOf(tokenRange(1, 40)).prompts)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400,"cpuTierSpaceFraction":0.95}`)
+			blocksOf := func(tokens []uint32) promptBlocks {
+				call, ok := fwksched.ReadRequestAttribute[trackedCall](newTestRequest(t, g, "b", "", "", tokens), trackedCallKey)
+				require.True(t, ok)
+				return call.blocks
+			}
+			var p1 *pod
+			for _, name := range []string{"p1", "p2"} {
+				ep := newTestEndpoint(name, bylabel.RoleDecode, nil)
+				require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+				if name == "p1" {
+					p1 = g.pods[ep.GetMetadata().ID]
+				}
+			}
+			p1.seatedSpace.replacePrompts(nil, blocksOf(tt.seated).prompts)
+			blocks := blocksOf(tokenRange(1, 24))
+			before := g.podChoices(blocks)
+			tt.change(g, p1, blocksOf)
+			fresh := blocks
+			fresh.counts = nil
+			after := g.podChoices(fresh)
+			require.ElementsMatch(t, after, g.podChoices(blocks))
+			if tt.name != "unchanged_pods_give_the_same_choices" {
+				require.NotElementsMatch(t, before, after, "the change must move the counts")
+			}
+		})
+	}
+}
+
+// TestPodChoiceCountsReused checks that podChoices counts a request's blocks on
+// a pod once while the pod's cache and seated space stay as they are: a cache
+// change made behind its generation is not seen.
+func TestPodChoiceCountsReused(t *testing.T) {
+	g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400,"cpuTierSpaceFraction":0.95}`)
+	ep := newTestEndpoint("p1", bylabel.RoleDecode, nil)
+	require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	p := g.pods[ep.GetMetadata().ID]
+	call, ok := fwksched.ReadRequestAttribute[trackedCall](newTestRequest(t, g, "b", "", "", tokenRange(1, 24)), trackedCallKey)
+	require.True(t, ok)
+	before := g.podChoices(call.blocks)
+	addPromptsToCache(p.cache, call.blocks.prompts) // behind the cache's generation
+	require.Equal(t, before, g.podChoices(call.blocks))
+	fresh := call.blocks
+	fresh.counts = nil
+	require.NotEqual(t, before, g.podChoices(fresh))
+}
+
 // seatOp replaces a thread's blocks with the given prompts, or releases them.
 type seatOp struct {
 	thread  int

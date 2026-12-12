@@ -136,16 +136,44 @@ func (g *GroupScheduler) podChoices(blocks promptBlocks) []podChoice {
 			continue // a pod that has not reported its sizes takes no seats
 		}
 		g.resizeCacheToCPUTier(p)
-		space := &p.seatedSpace
+		counts := g.countsOn(p, blocks, total)
 		choices = append(choices, podChoice{
 			pod:            p,
 			id:             id.String(),
-			uncachedTokens: total - numCachedPrefixTokens(p.cache, blocks.prompts, blocks.promptTokens, g.cfg.BlockSizeTokens),
-			freeBlocksAfterSeating: g.maxBlocksForSeatedThreads(p) - space.numBlocksUsed() -
-				g.numGrowthBlocks(p) - space.numBlocksNotUsed(blocks.prompts),
+			uncachedTokens: counts.uncachedTokens,
+			freeBlocksAfterSeating: g.maxBlocksForSeatedThreads(p) - p.seatedSpace.numBlocksUsed() -
+				g.numGrowthBlocks(p) - counts.numBlocksNotSeated,
 		})
 	}
 	return choices
+}
+
+// podChoiceCounts is what podChoices counts for a request's prompts on a pod,
+// walking every block, with the generations of the pod's cache and seated
+// space it was counted at.
+type podChoiceCounts struct {
+	cacheGeneration, seatedGeneration  uint64
+	uncachedTokens, numBlocksNotSeated int
+}
+
+// countsOn returns the counts of the blocks, of total tokens, on p. Pick asks
+// for them on every dispatch cycle while they rarely change, so they are kept
+// with the blocks and counted again only when the pod's cache or seated space
+// has changed. The caller holds g.mu.
+func (g *GroupScheduler) countsOn(p *pod, blocks promptBlocks, total int) podChoiceCounts {
+	if c, ok := blocks.counts[p]; ok && c.cacheGeneration == p.cacheGeneration && c.seatedGeneration == p.seatedSpace.generation {
+		return c
+	}
+	c := podChoiceCounts{
+		cacheGeneration:    p.cacheGeneration,
+		seatedGeneration:   p.seatedSpace.generation,
+		uncachedTokens:     total - numCachedPrefixTokens(p.cache, blocks.prompts, blocks.promptTokens, g.cfg.BlockSizeTokens),
+		numBlocksNotSeated: p.seatedSpace.numBlocksNotUsed(blocks.prompts),
+	}
+	if blocks.counts != nil {
+		blocks.counts[p] = c
+	}
+	return c
 }
 
 // seatOnBestPod seats t on the best pod where it fits, by betterThan, among

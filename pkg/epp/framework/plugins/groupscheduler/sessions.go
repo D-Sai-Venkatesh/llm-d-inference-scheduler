@@ -79,6 +79,12 @@ type thread struct {
 	// when the next request is dispatched, since that prompt includes the
 	// output.
 	lastResponseTokens int
+	// lastPromptTokens is the length of the thread's last dispatched prompt, and
+	// lastGrowthTokens by how much it was longer than the one before: that one's
+	// response, and what the client added after it, such as a tool's output.
+	// The next prompt is expected to grow as much.
+	lastPromptTokens int
+	lastGrowthTokens int
 	// seat is the pod the thread's requests go to, or nil before the thread
 	// is seated.
 	seat *pod

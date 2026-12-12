@@ -32,6 +32,56 @@ import (
 // 4-token blocks, a seat budget that never holds a session back, an idle time
 // of 20 s, and on one pod, p1, a GPU budget of 20 blocks: a 12-block prompt
 // fits beside a 4-block one, but not beside another 12-block one.
+// TestLastGrowth checks by how much a thread's next prompt is expected to
+// grow: as much as its last prompt grew over the one before, that one's
+// response and what the client added, measured when the prompt is dispatched
+// after a response.
+func TestLastGrowth(t *testing.T) {
+	req := func(id string, tokens []uint32, at int) queuedRequest {
+		return queuedRequest{id: id, agent: "A", thread: "A", tokens: tokens, arrived: at}
+	}
+	tests := []struct {
+		name       string
+		steps      []trafficStep
+		wantGrowth int
+	}{
+		{
+			name: "next_prompt_grows_by_the_response_and_what_was_added",
+			steps: []trafficStep{
+				{at: 0, heads: []queuedRequest{req("A1", tokenRange(1, 48), 0)}, want: "A1"},
+				{at: 0, sent: "A1", sentTo: "p1"}, {at: 1, ended: "A1", outputTokens: 8},
+				{at: 2, heads: []queuedRequest{req("A2", tokenRange(1, 96), 2)}, want: "A2"},
+			},
+			wantGrowth: 96 - 48,
+		},
+		{
+			name: "shorter_next_prompt_grows_by_nothing",
+			steps: []trafficStep{
+				{at: 0, heads: []queuedRequest{req("A1", tokenRange(1, 48), 0)}, want: "A1"},
+				{at: 0, sent: "A1", sentTo: "p1"}, {at: 1, ended: "A1", outputTokens: 8},
+				{at: 2, heads: []queuedRequest{req("A2", tokenRange(1, 20), 2)}, want: "A2"},
+			},
+		},
+		{
+			name: "prompt_without_a_response_since_the_last_measures_nothing",
+			steps: []trafficStep{
+				{at: 0, heads: []queuedRequest{req("A1", tokenRange(1, 48), 0)}, want: "A1"},
+				{at: 0, sent: "A1", sentTo: "p1"},
+				{at: 1, heads: []queuedRequest{req("A2", tokenRange(1, 96), 1)}, want: "A2"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":4000,"gpuSpaceTokens":1000}`)
+			eps := map[string]*fwkdl.ModelServer{"p1": newTestEndpoint("p1", bylabel.RoleDecode, nil)}
+			require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: eps["p1"]}))
+			newTestTraffic(t, g).run(tt.steps, eps)
+			require.Equal(t, tt.wantGrowth, g.sessions["A"].threads["A"].lastGrowthTokens)
+		})
+	}
+}
+
 func TestTurns(t *testing.T) {
 	a, b := tokenRange(1, 48), tokenRange(1001, 1048)
 	small := func(n uint32) []uint32 { return tokenRange(n*1000, n*1000+15) }

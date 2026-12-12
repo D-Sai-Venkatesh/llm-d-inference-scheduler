@@ -142,7 +142,7 @@ func (g *GroupScheduler) podChoices(blocks promptBlocks) []podChoice {
 			id:             id.String(),
 			uncachedTokens: counts.uncachedTokens,
 			freeBlocksAfterSeating: g.maxBlocksForSeatedThreads(p) - p.seatedSpace.numBlocksUsed() -
-				g.numGrowthBlocks(p) - counts.numBlocksNotSeated,
+				g.numReservedGrowthBlocks(p) - counts.numBlocksNotSeated,
 		})
 	}
 	return choices
@@ -194,7 +194,7 @@ func (g *GroupScheduler) seatOnBestPod(t *thread, blocks promptBlocks, open func
 }
 
 // numGrowthBlocks is the space, in blocks, by which the next prompts of the
-// pod's seated threads are expected to grow: each one's last response.
+// pod's seated threads have grown already: each one's last response.
 func (g *GroupScheduler) numGrowthBlocks(p *pod) int {
 	n := 0
 	for t := range p.seatedThreads {
@@ -203,11 +203,32 @@ func (g *GroupScheduler) numGrowthBlocks(p *pod) int {
 	return n
 }
 
+// numReservedGrowthBlocks is the space, in blocks, that seating keeps for the
+// next growth of the pod's seated threads: each one's last growth, or its last
+// response when that is larger. A pod is over budget only by numGrowthBlocks,
+// so the growth fills this room before a seat is given up for it.
+func (g *GroupScheduler) numReservedGrowthBlocks(p *pod) int {
+	n := 0
+	for t := range p.seatedThreads {
+		n += (max(t.lastResponseTokens, t.lastGrowthTokens) + g.cfg.BlockSizeTokens - 1) / g.cfg.BlockSizeTokens
+	}
+	return n
+}
+
 // chargeSeat counts a dispatched request's prompt blocks on its thread's seat,
 // in place of the thread's previous ones, and clears the thread's growth,
-// which the new prompt includes. Charging at dispatch lets the next Pick see
-// the space taken.
+// which the new prompt includes, once it has measured how much the prompt grew
+// since the last one. Charging at dispatch lets the next Pick see the
+// space taken.
 func (g *GroupScheduler) chargeSeat(t *thread, blocks promptBlocks) {
+	tokens := 0
+	for _, n := range blocks.promptTokens {
+		tokens += n
+	}
+	if t.lastResponseTokens > 0 && t.lastPromptTokens > 0 {
+		t.lastGrowthTokens = max(0, tokens-t.lastPromptTokens)
+	}
+	t.lastPromptTokens = tokens
 	t.lastResponseTokens = 0
 	if t.seat == nil {
 		return

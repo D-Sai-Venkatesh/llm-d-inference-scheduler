@@ -178,6 +178,7 @@ func tokenRange(from, to uint32) []uint32 {
 type seatedTokens struct {
 	tokens             []uint32
 	lastResponseTokens int
+	lastGrowthTokens   int
 }
 
 // TestPlacement runs with 4-token blocks and a 400-token CPU tier: 100 blocks
@@ -247,6 +248,36 @@ func TestPlacement(t *testing.T) {
 			want:   "p2",
 		},
 		{
+			// p1 keeps 10 blocks for the thread's next growth; with its 1-block
+			// response only, p1 would have more room (87 of 95 blocks to 90).
+			name: "expected_growth_of_a_thread_between_turns_counts",
+			seated: map[string][]seatedTokens{
+				"p1": {{tokens: tokenRange(201, 520), lastResponseTokens: 4, lastGrowthTokens: 40}},
+				"p2": {{tokens: tokenRange(601, 936)}},
+			},
+			tokens: tokenRange(1, 24),
+			want:   "p2",
+		},
+		{
+			// A running thread grows again when its response comes.
+			name: "running_thread_keeps_room_for_its_next_growth",
+			seated: map[string][]seatedTokens{
+				"p1": {{tokens: tokenRange(201, 520), lastGrowthTokens: 36}},
+				"p2": {{tokens: tokenRange(601, 936)}},
+			},
+			tokens: tokenRange(1, 24),
+			want:   "p2",
+		},
+		{
+			name: "response_larger_than_the_last_growth_counts",
+			seated: map[string][]seatedTokens{
+				"p1": {{tokens: tokenRange(201, 520), lastResponseTokens: 40, lastGrowthTokens: 4}},
+				"p2": {{tokens: tokenRange(601, 936)}},
+			},
+			tokens: tokenRange(1, 24),
+			want:   "p2",
+		},
+		{
 			name:   "blocks_shared_with_a_seated_thread_count_once",
 			seated: map[string][]seatedTokens{"p1": {{tokens: tokenRange(1, 360)}}, "p2": {{tokens: tokenRange(601, 960)}}},
 			tokens: tokenRange(1, 368),
@@ -278,7 +309,7 @@ func TestPlacement(t *testing.T) {
 			for name, threads := range tt.seated {
 				p := pods[name]
 				for _, st := range threads {
-					th := &thread{seat: p, lastResponseTokens: st.lastResponseTokens, blocksOnSeat: blocksOf(st.tokens).prompts}
+					th := &thread{seat: p, lastResponseTokens: st.lastResponseTokens, lastGrowthTokens: st.lastGrowthTokens, blocksOnSeat: blocksOf(st.tokens).prompts}
 					p.seatedThreads[th] = struct{}{}
 					p.seatedSpace.replacePrompts(nil, th.blocksOnSeat)
 				}

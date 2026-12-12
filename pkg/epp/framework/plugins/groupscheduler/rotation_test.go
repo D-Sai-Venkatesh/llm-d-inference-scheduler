@@ -23,12 +23,43 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 // TestRotation runs with 4-token blocks, a 400-token CPU tier, so a seat budget
 // of 95 blocks per pod, a GPU space that never holds a request back, a quantum
 // of 2 completed requests, and an idle time of 20 s.
+// TestOverBudget checks that a pod is over its seat budget only by what its
+// seated threads hold and the responses they got: the growth admission keeps
+// room for is not yet there.
+func TestOverBudget(t *testing.T) {
+	tests := []struct {
+		name               string
+		lastResponseTokens int
+		lastGrowthTokens   int
+		want               bool
+	}{
+		{name: "response_between_turns_puts_the_pod_over", lastResponseTokens: 40, want: true},
+		{name: "expected_growth_alone_does_not", lastGrowthTokens: 40},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newTestScheduler(t, `{"blockSizeTokens":4,"cpuTierSpaceTokens":400,"cpuTierSpaceFraction":0.95}`)
+			ep := newTestEndpoint("p1", bylabel.RoleDecode, nil)
+			require.NoError(t, g.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+			p := g.pods[ep.GetMetadata().ID]
+			g.resizeCacheToCPUTier(p)
+			call, ok := fwksched.ReadRequestAttribute[trackedCall](newTestRequest(t, g, "b", "", "", tokenRange(1, 360)), trackedCallKey)
+			require.True(t, ok)
+			th := &thread{seat: p, lastResponseTokens: tt.lastResponseTokens, lastGrowthTokens: tt.lastGrowthTokens, blocksOnSeat: call.blocks.prompts}
+			p.seatedThreads[th] = struct{}{}
+			p.seatedSpace.replacePrompts(nil, th.blocksOnSeat) // 90 of 95 blocks
+			require.Equal(t, tt.want, g.isOverBudget(p))
+		})
+	}
+}
+
 func TestRotation(t *testing.T) {
 	queued := func(id, agent string, tokens []uint32, arrived int) queuedRequest {
 		return queuedRequest{id: id, agent: agent, thread: agent, tokens: tokens, arrived: arrived}

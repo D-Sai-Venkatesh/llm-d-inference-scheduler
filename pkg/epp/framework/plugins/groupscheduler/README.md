@@ -21,8 +21,11 @@ seat back only when a waiting session needs the room or a pod outgrows its space
   `x-request-id` header, which a coordinator sends unchanged on every call of a turn. A session is
   admitted as a whole, and each of its threads is seated on one pod.
 - **Two spaces per pod.** The *seat budget* is a share of the pod's CPU tier space (0.80 by
-  default): room promised to the seated threads for their last prompts, plus their *growth*, the
-  length of each one's last response, by which its next prompt is longer. The *GPU budget* is a
+  default): room promised to the seated threads for their last prompts and the responses they got.
+  Seating also keeps room for each one's next *growth*: as much as its last prompt grew (the
+  response before it, and what the client added, such as a tool's output), or its last response
+  when that is larger. A pod is over its budget only by what its threads hold and the responses they
+  got, so their growth fills the kept room before a seat is given up for it. The *GPU budget* is a
   share of the pod's GPU space (0.80 by default), taken by the requests running on the pod. Each
   block counts once, however many prompts include it. Without a CPU tier both spaces have the GPU's
   size.
@@ -194,9 +197,9 @@ once when a request reaches a pod without a dispatch reservation.
 - **A finished session keeps its seats for `idleSeconds`.** Nothing tells the plugin that an agent
   is done, so its seats go only once its threads have been idle that long (or it completed its
   quantum); until then, sessions waiting for that room wait.
-- **Growth is the last response's length.** A thread's next prompt also carries the next user or
-  tool message, which is not known ahead, so seated prompts can exceed the seat budget until the
-  next dispatch decision gives a seat up.
+- **Growth is an estimate.** How much a thread's next prompt grows is not known ahead; seating
+  expects as much as the last one grew. When it grows more, seated prompts can exceed the seat
+  budget until the next dispatch decision gives a seat up.
 - **Disaggregated prefill and decode needs conditional decode.** Without it, a turn's decode call
   waits like a first call and may miss the prefill pod's KV lease. Prefill pods are not budgeted:
   their model servers queue the prefills they get. With the llm-d-router sidecar instead of the
